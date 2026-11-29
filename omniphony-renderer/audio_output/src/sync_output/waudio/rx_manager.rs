@@ -4,6 +4,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use waudio_proto::control::{ControlCommand, ControlPacket};
 use waudio_proto::sync::{
     CLOCK_BEACON_PACKET_LEN, CLOCK_PONG_PACKET_LEN, ClockBeacon, ClockPing, ClockPong,
 };
-use waudio_proto::{LogicalChannel, RxOutputMode};
+use waudio_proto::{LogicalChannel, RxOutputMode, flags};
 
 use super::clock::{MasterClockAnchor, mono_now_ns};
 use super::config::StaticWirelessEndpoint;
@@ -220,37 +221,95 @@ impl RxRegistry {
     }
 
     pub fn on_ready(&self, device_id: u64, assigned_ch: LogicalChannel, now_ns: u64) {
-        let mut guard = self.endpoints.write();
-        if let Some(ep) = guard
-            .iter_mut()
-            .flatten()
-            .find(|ep| ep.device_id == device_id)
+        let mut slot_update = None;
         {
-            ep.logical_ch = assigned_ch;
-            ep.state = RxNodeState::Ready;
-            ep.last_seen_ns = now_ns;
+            let mut guard = self.endpoints.write();
+            if let Some(ep) = guard
+                .iter_mut()
+                .flatten()
+                .find(|ep| ep.device_id == device_id)
+            {
+                ep.logical_ch = assigned_ch;
+                ep.state = RxNodeState::Ready;
+                ep.muted = false;
+                ep.last_seen_ns = now_ns;
+                slot_update = Some((ep.slot, ep.gain, ep.output_mode));
+            }
+        }
+        if let Some((slot, gain, output_mode)) = slot_update {
+            self.update_routing(|r| {
+                r.wireless_sources[slot] = Some(WirelessSlot {
+                    logical_ch: assigned_ch as u8,
+                    device_id,
+                    gain,
+                    muted: false,
+                    output_mode,
+                });
+            });
         }
     }
 
+    /// Update telemetry from RX. Returns `Some(control_addr)` when a hardware
+    /// `amp_fault` occurred so the manager immediately transmits a failsafe mute.
     pub fn on_telemetry(
         &self,
         device_id: u64,
         telemetry: RxTelemetrySnapshot,
         now_ns: u64,
-    ) {
-        let mut guard = self.endpoints.write();
-        if let Some(ep) = guard
-            .iter_mut()
-            .flatten()
-            .find(|ep| ep.device_id == device_id)
+    ) -> Option<SocketAddr> {
+        let mut fault_slot = None;
+        let mut fault_ctrl_addr = None;
         {
-            ep.last_seen_ns = now_ns;
-            ep.telemetry = telemetry;
-            if telemetry.amp_fault != 0 {
-                ep.state = RxNodeState::Fault;
-                ep.muted = true;
+            let mut guard = self.endpoints.write();
+            if let Some(ep) = guard
+                .iter_mut()
+                .flatten()
+                .find(|ep| ep.device_id == device_id)
+            {
+                ep.last_seen_ns = now_ns;
+                ep.telemetry = telemetry;
+                if telemetry.amp_fault != 0 {
+                    ep.state = RxNodeState::Fault;
+                    ep.muted = true;
+                    fault_slot = Some(ep.slot);
+                    fault_ctrl_addr = ep.control_addr;
+                }
             }
         }
+        if let Some(slot) = fault_slot {
+            self.update_routing(|r| {
+                if let Some(ws) = r.wireless_sources[slot].as_mut() {
+                    ws.muted = true;
+                }
+            });
+        }
+        fault_ctrl_addr
+    }
+
+    /// Set mute state for a single RX node and mirror into `RoutingSnapshot`.
+    pub fn set_rx_mute(&self, device_id: u64, mute: bool) -> Option<SocketAddr> {
+        let mut control_addr = None;
+        let mut target_slot = None;
+        {
+            let mut guard = self.endpoints.write();
+            if let Some(ep) = guard
+                .iter_mut()
+                .flatten()
+                .find(|ep| ep.device_id == device_id)
+            {
+                ep.muted = mute;
+                control_addr = ep.control_addr;
+                target_slot = Some(ep.slot);
+            }
+        }
+        if let Some(slot) = target_slot {
+            self.update_routing(|r| {
+                if let Some(ws) = r.wireless_sources[slot].as_mut() {
+                    ws.muted = mute;
+                }
+            });
+        }
+        control_addr
     }
 
     /// Reassign a known RX device to a new logical channel & output mode.
@@ -311,6 +370,15 @@ impl RxRegistry {
     }
 }
 
+/// Outbound control packet enqueued by [`super::WaudioControlHandle`] for
+/// immediate transmission on the TX control UDP socket.
+#[derive(Debug, Clone, Copy)]
+pub struct OutboundControl {
+    pub dst: SocketAddr,
+    pub packet: ControlPacket,
+    pub flags: u16,
+}
+
 pub struct RxManagerConfig {
     pub bind_addr: String,
     pub clock_port: u16,
@@ -323,6 +391,7 @@ pub struct RxManagerConfig {
 pub struct RxManagerThread {
     pub clock_local_addr: SocketAddr,
     pub control_local_addr: SocketAddr,
+    pub outbound_tx: mpsc::Sender<OutboundControl>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -352,12 +421,15 @@ impl RxManagerThread {
         control_sock.set_nonblocking(true)?;
         let control_local_addr = control_sock.local_addr()?;
 
+        let (outbound_tx, outbound_rx) = mpsc::channel();
+
         let handle = thread::Builder::new()
             .name("waudio-rx-mgr".into())
             .spawn(move || {
                 run_rx_manager(
                     clock_sock,
                     control_sock,
+                    outbound_rx,
                     cfg.session_id,
                     cfg.target_jitter_ms,
                     cfg.beacon_broadcast_addr,
@@ -370,6 +442,7 @@ impl RxManagerThread {
         Ok(Self {
             clock_local_addr,
             control_local_addr,
+            outbound_tx,
             handle: Some(handle),
         })
     }
@@ -385,6 +458,7 @@ impl RxManagerThread {
 fn run_rx_manager(
     clock_sock: UdpSocket,
     control_sock: UdpSocket,
+    outbound_rx: mpsc::Receiver<OutboundControl>,
     session_id: u64,
     target_jitter_ms: u16,
     beacon_broadcast_addr: Option<SocketAddr>,
@@ -401,6 +475,14 @@ fn run_rx_manager(
 
     while !shutdown.load(Ordering::Relaxed) {
         let mut did_work = false;
+
+        // 0. Transmit any host-initiated control commands (reassignment / mute).
+        while let Ok(cmd) = outbound_rx.try_recv() {
+            did_work = true;
+            if let Ok(n) = cmd.packet.encode(session_id, cmd.flags, &mut tx_buf) {
+                let _ = control_sock.send_to(&tx_buf[..n], cmd.dst);
+            }
+        }
 
         // 1. Drain clock ping packets immediately for lowest timestamp jitter.
         while let Ok((len, src)) = clock_sock.recv_from(&mut rx_buf) {
@@ -480,7 +562,7 @@ fn run_rx_manager(
                         temp_c,
                         amp_fault,
                     } => {
-                        registry.on_telemetry(
+                        if let Some(fault_addr) = registry.on_telemetry(
                             pkt.device_id,
                             RxTelemetrySnapshot {
                                 seq_lost,
@@ -493,7 +575,22 @@ fn run_rx_manager(
                                 amp_fault,
                             },
                             now_ns,
-                        );
+                        ) {
+                            log::error!(
+                                "waudio rx_manager: amp_fault=0x{amp_fault:02x} on device 0x{:016x}, sending failsafe mute",
+                                pkt.device_id
+                            );
+                            let mute_pkt = ControlPacket {
+                                device_id: pkt.device_id,
+                                command: ControlCommand::MuteControl {
+                                    mute: true,
+                                    at_pts: 0,
+                                },
+                            };
+                            if let Ok(n) = mute_pkt.encode(session_id, flags::MUTE, &mut tx_buf) {
+                                let _ = control_sock.send_to(&tx_buf[..n], fault_addr);
+                            }
+                        }
                     }
                     ControlCommand::AssignChannel { .. } | ControlCommand::MuteControl { .. } => {}
                 }

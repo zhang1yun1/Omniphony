@@ -509,3 +509,17 @@ waudio:
   - `cargo build -p waudio_rx_sim --bin waudio-rx-sim`：构建通过。
 - **下一步**：进入 **M4**（7.1.4 完整示例配置、热重分配/故障恢复/多节点并发闭环测试、TrueHD + PipeWire 实机联调手册）与 **M5**（`waudio_proto` C 头文件生成 + Rust/C ABI 校验测试 + ARM64 交叉编译就绪）。
 
+### 2026-11-29 — M4：7.1.4 全场景配置、8 节点并发与热切道/故障保护闭环（✅ 软件端已完成，待原生 Linux 真机实测）
+- 补齐 TX 主动控制面下发与安全保护闭环：
+  - `audio_output/src/sync_output/waudio/{rx_manager.rs, mod.rs}`：新增 `OutboundControl` 下发队列与 `WaudioControlHandle::{reassign_rx_channel, set_rx_mute}`；热切道时立即将旧槽位静音并下发 `AssignChannel`，待 RX 确认 `Ready` 后自动解除静音；收到 RX 上报 `amp_fault != 0` 时立即锁存 `RxNodeState::Fault`、静音路由槽位并回发 `MuteControl { mute: true }`。
+  - `waudio_rx_sim/src/net.rs`：收到新声道 `AssignChannel` 时自动清空旧声道 `PtsJitterBuffer` 与 `XorFecDecoder` 并回复 `Ready`；支持 `amp_fault_code` 注入测试。
+- 新增两套标准 7.1.4 安装配置模板：
+  - `layouts/waudio-7.1.4-tv.yaml`（前置 FL/FR/C/LFE 走 TX 有线 4 路 DAC，环绕与 4 天空走 8 个无线 RX）。
+  - `layouts/waudio-7.1.4-projector.yaml`（后环绕与后天空走 TX 有线 4 路 DAC，前置/LFE/侧环绕/前天空走 8 个无线 RX）。
+- 新增实机联调与校准手册：`docs/waudio-714-bringup-guide.md`（覆盖 5GHz AP 调优、Pro Audio 声卡、`harletty-bridge` TrueHD 解码、Kodi/mpv PipeWire 虚拟 Sink、`waudio-rx-sim` 局域网联调与双通道脉冲环回校准步骤）。
+- **验收结果**：
+  - `cargo test -p waudio_rx_sim --test full_714_scenarios`：**3/3 通过**（TV/Projector 配置 12 声道完整覆盖；8 个无线 RX 并发锁相 0 TX overrun；热切道 `SL → TFL (Line)` 与 `amp_fault` 双向静音闭环通过）。
+  - `cargo test -p waudio_rx_sim --test closed_loop_sync`（4/4）、`cargo test -p audio_output --test waudio_backend`（4/4）、`cargo test --test waudio_cli`（1/1）：全部通过。
+  - `cargo clippy -p waudio_rx_sim --no-deps --all-targets -- -D warnings`：0 warnings。
+- **下一步**：进入 **M5**，冻结 `waudio_proto` v1 C99 嵌入式头文件（`waudio_proto/include/waudio_proto.h`），编写 Rust ↔ C（`gcc` 编译运行）跨语言 ABI 与编解码一致性测试，并补齐 ARM64 交叉编译说明。
+

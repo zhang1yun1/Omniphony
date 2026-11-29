@@ -1,0 +1,43 @@
+# WAudio 7.1.4 — Projector Installation Profile (WAudio_Architecture_Design.md §4.2)
+#
+# TX sits at the rear of the room near the projector:
+#   - Rear surrounds (SBL/SBR) + Rear heights (TBL/TBR) use 4 wired DAC channels on TX.
+#   - Front LCR + LFE (wireless active sub via RX-Line) + Sides + Front heights use 8 wireless RX nodes.
+#   (To run 100% wireless with TimerDriver, set wired_channels: 0 and assign all 12 routes to wireless.)
+#
+# Usage:
+#   orender --speaker-layout layouts/7.1.4.yaml \
+#           --output-backend waudio \
+#           --waudio-config layouts/waudio-7.1.4-projector.yaml
+
+bind_addr: "0.0.0.0"
+audio_port: 51000
+clock_port: 51001
+control_port: 51002
+packet_ms: 4
+fec_k: 4
+sample_format: pcm24
+wireless_jitter_ms: 40
+network_lead_ms: 6
+wired_align_offset_ms: 0.0
+wired_device: null
+wired_channels: 4
+
+routes:
+  # ── Wired Rear Channels near Projector (TX DAC 0..3) ──
+  - { logical: SBL, target: wired, channel: 0, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: SBR, target: wired, channel: 1, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: TBL, target: wired, channel: 2, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: TBR, target: wired, channel: 3, gain_db: 0.0, extra_delay_ms: 0.0 }
+
+  # ── Wireless Front Stage + Active Subwoofer (RX-Line) ──
+  - { logical: FL,  target: wireless, device_id: "0x0000000000000011", mode: line }
+  - { logical: FR,  target: wireless, device_id: "0x0000000000000012", mode: line }
+  - { logical: C,   target: wireless, device_id: "0x0000000000000013", mode: line }
+  - { logical: LFE, target: wireless, device_id: "0x0000000000000014", mode: line }
+
+  # ── Wireless Side Surrounds + Front Heights ──
+  - { logical: SL,  target: wireless, device_id: "0x0000000000000015", mode: power }
+  - { logical: SR,  target: wireless, device_id: "0x0000000000000016", mode: power }
+  - { logical: TFL, target: wireless, device_id: "0x0000000000000017", mode: power }
+  - { logical: TFR, target: wireless, device_id: "0x0000000000000018", mode: power }

@@ -1,0 +1,44 @@
+# WAudio 7.1.4 — TV Installation Profile (WAudio_Architecture_Design.md §4.1)
+#
+# TX sits near the TV cabinet:
+#   - Front LCR + LFE use 4 wired DAC channels on TX (aligned to wireless latency).
+#   - Surrounds (SL/SR/BL/BR) and 4 Heights (TFL/TFR/TBL/TBR) use 8 wireless RX nodes.
+#
+# Usage:
+#   orender --speaker-layout layouts/7.1.4.yaml \
+#           --output-backend waudio \
+#           --waudio-config layouts/waudio-7.1.4-tv.yaml
+
+bind_addr: "0.0.0.0"
+audio_port: 51000
+clock_port: 51001
+control_port: 51002
+packet_ms: 4
+fec_k: 4
+sample_format: pcm24
+wireless_jitter_ms: 40
+network_lead_ms: 6
+# Fine-tune after two-channel loopback pulse calibration (ms)
+wired_align_offset_ms: 0.0
+# Set to your PipeWire Pro Audio node.name (or null for default sink)
+wired_device: null
+wired_channels: 4
+
+routes:
+  # ── Wired Front Stage + Subwoofer (TX DAC 0..3) ──
+  - { logical: FL,  target: wired, channel: 0, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: FR,  target: wired, channel: 1, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: C,   target: wired, channel: 2, gain_db: 0.0, extra_delay_ms: 0.0 }
+  - { logical: LFE, target: wired, channel: 3, gain_db: 0.0, extra_delay_ms: 0.0 }
+
+  # ── Wireless Surrounds (RX-1..RX-4) ──
+  - { logical: SL,  target: wireless, device_id: "0x0000000000000001", mode: power }
+  - { logical: SR,  target: wireless, device_id: "0x0000000000000002", mode: power }
+  - { logical: SBL, target: wireless, device_id: "0x0000000000000003", mode: power }
+  - { logical: SBR, target: wireless, device_id: "0x0000000000000004", mode: power }
+
+  # ── Wireless Heights (RX-5..RX-8) ──
+  - { logical: TFL, target: wireless, device_id: "0x0000000000000005", mode: power }
+  - { logical: TFR, target: wireless, device_id: "0x0000000000000006", mode: power }
+  - { logical: TBL, target: wireless, device_id: "0x0000000000000007", mode: power }
+  - { logical: TBR, target: wireless, device_id: "0x0000000000000008", mode: power }

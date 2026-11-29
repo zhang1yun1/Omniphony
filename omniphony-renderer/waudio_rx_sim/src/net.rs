@@ -3,7 +3,7 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,8 @@ pub struct RxSharedState {
     pub audio_packets_rx: AtomicU64,
     pub fec_recovered: AtomicU64,
     pub seq_lost: AtomicU64,
+    /// Simulated or hardware amplifier fault code (`0` = healthy).
+    pub amp_fault_code: AtomicU8,
 }
 
 impl RxSharedState {
@@ -52,6 +54,7 @@ impl RxSharedState {
             audio_packets_rx: AtomicU64::new(0),
             fec_recovered: AtomicU64::new(0),
             seq_lost: AtomicU64::new(0),
+            amp_fault_code: AtomicU8::new(0),
         }
     }
 }
@@ -209,12 +212,19 @@ fn run_rx_net(
             {
                 match pkt.command {
                     ControlCommand::AssignChannel { logical_ch, .. } => {
+                        let changed = registered_ch != Some(logical_ch);
                         registered_ch = Some(logical_ch);
                         active_session = common.session_id;
                         shared.session_id.store(active_session, Ordering::Relaxed);
                         shared
                             .assigned_channel
                             .store(logical_ch as u32, Ordering::Relaxed);
+                        if changed {
+                            // Flush stale channel audio before accepting the newly assigned channel.
+                            shared.jitter.lock().clear();
+                            fec_dec.reset();
+                            expected_seq = None;
+                        }
                         let ready = ControlPacket {
                             device_id: cfg.device_id,
                             command: ControlCommand::Ready {
@@ -336,7 +346,7 @@ fn run_rx_net(
                         .round()
                         .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
                     temp_c: 35,
-                    amp_fault: 0,
+                    amp_fault: shared.amp_fault_code.load(Ordering::Relaxed),
                 },
             };
             if let Ok(n) = tele.encode(active_session, 0, &mut tx_buf) {

@@ -15,16 +15,20 @@ pub mod wireless_tx;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use anyhow::Result;
 use audio_rt::frame_ring;
 use parking_lot::Mutex;
-use waudio_proto::{LOGICAL_CHANNELS, SampleFormat};
+use waudio_proto::control::{ControlCommand, ControlPacket};
+use waudio_proto::{LOGICAL_CHANNELS, LogicalChannel, RxOutputMode, SampleFormat, flags};
 
 use self::clock::{MasterClockAnchor, mono_now_ns};
 use self::config::WaudioConfig;
 use self::router::{WaudioRtProcessor, WirelessBatchMeta, triple_buffer};
-use self::rx_manager::{RxEndpoint, RxManagerConfig, RxManagerThread, RxRegistry};
+use self::rx_manager::{
+    OutboundControl, RxEndpoint, RxManagerConfig, RxManagerThread, RxRegistry,
+};
 use self::wired_driver::{MasterDriverHandle, TimerDriver};
 use self::wireless_tx::{WirelessTxConfig, WirelessTxStats, WirelessTxThread};
 use crate::sync_output::core::OutputCore;
@@ -46,6 +50,8 @@ pub struct WaudioControlHandle {
     pub tx_stats: Arc<WirelessTxStats>,
     pub wireless_overruns: Arc<AtomicU64>,
     pub bound_ports: WaudioBoundPorts,
+    target_jitter_ms: u16,
+    outbound_ctrl: Mutex<mpsc::Sender<OutboundControl>>,
 }
 
 impl WaudioControlHandle {
@@ -55,6 +61,71 @@ impl WaudioControlHandle {
 
     pub fn set_master_mute(&self, mute: bool) {
         self.registry.update_routing(|r| r.master_mute = mute);
+    }
+
+    /// Safely reassign a registered RX node to a new logical channel & output mode:
+    /// immediately mutes the slot, transmits `AssignChannel` with a future
+    /// `enable_at_pts`, and automatically unmutes once the RX confirms `Ready`.
+    pub fn reassign_rx_channel(
+        &self,
+        device_id: u64,
+        logical_ch: LogicalChannel,
+        output_mode: RxOutputMode,
+    ) -> Result<()> {
+        let Some(dst) = self
+            .registry
+            .assign_channel(device_id, logical_ch, output_mode)
+        else {
+            anyhow::bail!("RX device 0x{device_id:016x} is not currently registered");
+        };
+        let enable_at_pts = self
+            .clock_anchor
+            .snapshot()
+            .map(|s| s.master_sample_pos + u64::from(s.sample_rate_hz) / 10)
+            .unwrap_or(0);
+        let packet = ControlPacket {
+            device_id,
+            command: ControlCommand::AssignChannel {
+                logical_ch,
+                output_mode,
+                target_jitter_ms: self.target_jitter_ms,
+                enable_at_pts,
+            },
+        };
+        self.outbound_ctrl
+            .lock()
+            .send(OutboundControl {
+                dst,
+                packet,
+                flags: flags::ROUTE_CHANGE | flags::KEY_PTS_ENABLE,
+            })
+            .map_err(|_| anyhow::anyhow!("WAudio RX manager channel closed"))?;
+        Ok(())
+    }
+
+    /// Mute or unmute a single RX node (updates TX routing snapshot and notifies RX).
+    pub fn set_rx_mute(&self, device_id: u64, mute: bool) -> Result<()> {
+        let Some(dst) = self.registry.set_rx_mute(device_id, mute) else {
+            anyhow::bail!("RX device 0x{device_id:016x} is not currently registered");
+        };
+        let at_pts = self
+            .clock_anchor
+            .snapshot()
+            .map(|s| s.master_sample_pos)
+            .unwrap_or(0);
+        let packet = ControlPacket {
+            device_id,
+            command: ControlCommand::MuteControl { mute, at_pts },
+        };
+        self.outbound_ctrl
+            .lock()
+            .send(OutboundControl {
+                dst,
+                packet,
+                flags: if mute { flags::MUTE } else { 0 },
+            })
+            .map_err(|_| anyhow::anyhow!("WAudio RX manager channel closed"))?;
+        Ok(())
     }
 }
 
@@ -199,6 +270,8 @@ impl WaudioSyncOutput {
             tx_stats: Arc::clone(&wireless_tx.stats),
             wireless_overruns,
             bound_ports,
+            target_jitter_ms: cfg.wireless_jitter_ms,
+            outbound_ctrl: Mutex::new(rx_manager.outbound_tx.clone()),
         });
 
         log::info!(
