@@ -50,8 +50,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use audio_output::sync_output::{
     ChannelMap, OutputCore, OutputCoreConfig, SourceTap, SyncOutput, SyncOutputConfig,
-    SyncSnapshot, SyncTelemetry, negotiate,
+    SyncSnapshot, SyncTelemetry, WaudioSyncOutput, negotiate,
 };
+use audio_output::sync_output::waudio::config::WaudioConfig;
 use audio_rt::{Producer, frame_ring};
 use audio_sync::{Accounting, DiscontinuityEvent, DiscontinuityReason, InFlightAudit, Stage};
 use bridge_api::RInputTransport;
@@ -225,13 +226,34 @@ struct BlockFormat {
     channels: usize,
 }
 
+enum DeviceOutput {
+    Standard(SyncOutput),
+    Waudio(WaudioSyncOutput),
+}
+
+impl DeviceOutput {
+    fn is_streaming(&self) -> bool {
+        match self {
+            Self::Standard(o) => o.is_streaming(),
+            Self::Waudio(o) => o.is_streaming(),
+        }
+    }
+
+    fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Standard(o) => o.refusal(),
+            Self::Waudio(o) => o.refusal(),
+        }
+    }
+}
+
 /// The device side of an epoch: opened for the format of the first block
 /// rendered, and again when that format changes (another stream rate, the
 /// output switched between speakers and headphones) or when the channel
 /// mapping does.
 struct Device {
     producer: Producer,
-    output: SyncOutput,
+    output: DeviceOutput,
     /// The host the device belongs to, where a platform has several.
     host: Option<&'static str>,
     format: BlockFormat,
@@ -260,7 +282,7 @@ impl FileState {
     /// The file `output` asks for, if it is one.
     fn for_output(output: &OutputKind) -> Option<FileOut> {
         match output {
-            OutputKind::Device => None,
+            OutputKind::Device | OutputKind::Waudio { .. } => None,
             OutputKind::File {
                 destination,
                 format,
@@ -568,12 +590,23 @@ impl Source {
 pub enum OutputKind {
     /// The audio device, through the sync output.
     Device,
+    /// WAudio hybrid wired/wireless TX output backend.
+    Waudio {
+        config_path: Option<PathBuf>,
+    },
     /// A file, a FIFO or standard output (`-`): no device and no clock, the
     /// samples are written as they are rendered.
     File {
         destination: String,
         format: FileSinkFormat,
     },
+}
+
+impl OutputKind {
+    /// True when the output runs against a realtime device/network clock.
+    pub fn is_realtime(&self) -> bool {
+        matches!(self, Self::Device | Self::Waudio { .. })
+    }
 }
 
 /// Everything a run of the host is given: what `render` resolves from its
@@ -1055,7 +1088,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         let stream_playing = epoch
             .as_ref()
             .is_some_and(|ep| ep.kind == EpochKind::Stream);
-        if !stream_playing && settings.output == OutputKind::Device {
+        if !stream_playing && settings.output.is_realtime() {
             let t = reference_now_s();
             match idle_feeder.poll(Instant::now(), &idle_feed_inputs(&engine)) {
                 Some(chunk) => {
@@ -1610,6 +1643,58 @@ fn start_device(
     let wanted_rate = settings.output_rate_hz.unwrap_or(format.rate);
     let quantum = (u64::from(config.quantum) * u64::from(wanted_rate) / u64::from(QUANTUM_RATE))
         .clamp(64, 8192) as u32;
+
+    if let OutputKind::Waudio { config_path } = &settings.output {
+        let waudio_cfg = if let Some(path) = config_path {
+            WaudioConfig::load_from_file(path)?
+        } else if let Some(shared) = config.config_path.as_deref() {
+            WaudioConfig::load_from_file(shared).unwrap_or_default()
+        } else {
+            WaudioConfig::default()
+        };
+        let device_rate = wanted_rate;
+        let capacity = (RING_SECONDS * format.rate as f64) as usize;
+        let (producer, consumer) = frame_ring(format.channels, capacity);
+        let mut core_config = OutputCoreConfig::new(format.channels, format.rate, device_rate, 8192);
+        let paced = kind == EpochKind::Stream && ctx.source.device_paced(settings.source_clock);
+        if paced {
+            core_config.servo.pacing = audio_sync::Pacing::Device;
+        }
+        if kind == EpochKind::Stream && ctx.source.follows_the_writer(settings.source_clock) {
+            let follow = audio_sync::ServoConfig::follow();
+            core_config.servo = audio_sync::ServoConfig {
+                source_rate_hz: core_config.servo.source_rate_hz,
+                output_rate_hz: core_config.servo.output_rate_hz,
+                resampler_lookahead_frames: core_config.servo.resampler_lookahead_frames,
+                ..follow
+            };
+        }
+        if let Some(hz) = settings.loop_bandwidth_hz {
+            core_config.servo.loop_bandwidth_hz = hz;
+        }
+        core_config.servo.realign_threshold_s = settings.realign_threshold_ms / 1e3;
+        core_config.servo.target_latency_s = ctx.target_ms / 1e3;
+        let core = OutputCore::new(
+            core_config,
+            consumer,
+            Arc::clone(tap),
+            Arc::clone(telemetry),
+        );
+        let output = WaudioSyncOutput::start(&waudio_cfg, device_rate, quantum, core)?;
+        let pace_limit = paced.then(|| (ctx.target_ms / 1e3 * format.rate as f64).round() as usize);
+        return Ok((
+            Device {
+                producer,
+                output: DeviceOutput::Waudio(output),
+                host: Some("WAudio"),
+                format,
+                mapping,
+                device_rate,
+            },
+            pace_limit,
+        ));
+    }
+
     let negotiated = negotiate(&SyncOutputConfig {
         node_name: "omniphony-sync".into(),
         target: settings.output_target.clone(),
@@ -1662,7 +1747,7 @@ fn start_device(
     Ok((
         Device {
             producer,
-            output,
+            output: DeviceOutput::Standard(output),
             host,
             format,
             mapping,

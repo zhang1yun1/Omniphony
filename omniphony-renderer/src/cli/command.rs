@@ -169,6 +169,11 @@ pub struct RenderArgs {
     /// Format of the `file` backend: option `output_file_format`.
     #[arg(skip = OutputFileFormatArg::RawF32)]
     pub output_file_format: OutputFileFormatArg,
+    /// Optional YAML configuration file for the `waudio` hybrid wired/wireless
+    /// output backend (falls back to `$WAUDIO_CONFIG` or the shared config's
+    /// `waudio:` section).
+    #[arg(long, value_name = "PATH")]
+    pub waudio_config: Option<PathBuf>,
 
     /// Presentation or substream selector passed to the bridge plugin.
     /// "best" selects the richest available presentation (default).
@@ -529,6 +534,8 @@ pub enum OutputBackend {
     /// CoreAudio audio output (macOS only).
     #[cfg(target_os = "macos")]
     Coreaudio,
+    /// WAudio hybrid wired/wireless multi-channel TX output backend.
+    Waudio,
     /// Write rendered interleaved f32 to stdout / a file / a named pipe (FIFO).
     /// Non-realtime: no device clock, no resampling. See
     /// `--output-file` and `--output-file-format`.
@@ -642,6 +649,7 @@ impl std::str::FromStr for OutputBackend {
             "asio" => Ok(Self::Asio),
             #[cfg(target_os = "macos")]
             "coreaudio" | "core-audio" => Ok(Self::Coreaudio),
+            "waudio" => Ok(Self::Waudio),
             "file" => Ok(Self::File),
             // Platform-agnostic alias for the realtime device backend, so a
             // host (e.g. Studio) can request "device" without knowing whether

@@ -20,8 +20,11 @@ anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
+serde_yaml_ng.workspace = true
+socket2.workspace = true
 audio_rt.workspace = true
 audio_sync.workspace = true
+waudio_proto.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true

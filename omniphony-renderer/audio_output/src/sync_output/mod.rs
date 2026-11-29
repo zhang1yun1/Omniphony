@@ -20,6 +20,7 @@ pub mod device;
 pub mod pipewire;
 pub mod source_tap;
 pub mod telemetry;
+pub mod waudio;
 
 pub use self::core::{DeviceTiming, OutputCore, OutputCoreConfig};
 pub use clock::reference_now_s;
@@ -31,3 +32,4 @@ pub use device::{
 pub use pipewire::{PipewireSyncOutput, PipewireSyncOutputConfig};
 pub use source_tap::SourceTap;
 pub use telemetry::{SyncSnapshot, SyncTelemetry};
+pub use waudio::{WaudioBoundPorts, WaudioControlHandle, WaudioSyncOutput};

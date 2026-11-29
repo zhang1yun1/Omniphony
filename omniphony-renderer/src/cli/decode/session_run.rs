@@ -133,6 +133,12 @@ fn host_config_from(
                 OutputFileFormatArg::Caf => audio_output::FileSinkFormat::Caf,
             },
         },
+        Some(OutputBackend::Waudio) => OutputKind::Waudio {
+            config_path: args
+                .waudio_config
+                .clone()
+                .or_else(|| std::env::var_os("WAUDIO_CONFIG").map(std::path::PathBuf::from)),
+        },
         Some(OutputBackend::Unsupported) | None => {
             anyhow::bail!(
                 "no realtime output backend on this platform: use `--output-backend file`"
@@ -143,7 +149,7 @@ fn host_config_from(
     };
     // An offline render — a file out, once — reads its INPUT whatever the
     // config's input mode says: the live sink is none of its business.
-    let offline = output != OutputKind::Device && !args.continuous;
+    let offline = !output.is_realtime() && !args.continuous;
     // The input as the config states it; the run starts on what that names,
     // and its controls start from it.
     let live = render_cfg.live_input.as_ref();

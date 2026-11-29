@@ -473,3 +473,21 @@ waudio:
   - `cargo clippy -p waudio_proto --all-targets -- -D warnings`：零警告通过。
 - **下一步**：进入 **M2**，在 `audio_output/src/sync_output/waudio/` 实现 TX 侧混合输出后端（`MasterClockAnchor`、`RoutingSnapshot`、`WiredAlignDelayBank`、`wireless_tx`、`rx_manager`、`WaudioSyncOutput`）并接入 `host_audio` 与 `sync_host`。
 
+### 2026-11-29 — M2：TX 侧 WAudio 混合输出后端与 `orender` 集成（✅ 已完成）
+- 在 `omniphony-renderer/audio_output/src/sync_output/waudio/` 实现完整 TX 混合输出后端（零新增外部第三方 crate，全部复用 workspace 依赖）：
+  - `config.rs`：`WaudioConfig` YAML 解析与校验（兼容独立配置或共享 `config.yaml` 的 `waudio:` 段）、`parse_device_id`、`build_initial_routing`。
+  - `clock.rs`：Seqlock 无锁 `MasterClockAnchor`（RT 线程纯原子发布，非 RT 线程无撕裂快照与精确样本外推 `extrapolate_sample_pos`）。
+  - `router.rs`：自研零依赖无锁三缓冲 `TripleBuffer<RoutingSnapshot>`、`WiredAlignDelayBank`（最高 250ms 有线对齐延迟 + 5ms 防爆音静音斜坡）、`WaudioRtProcessor`（RT 回调零分配/零锁/自动将对齐延迟累加至 `heard_delay_s` 以支持上游 A/V Sync）。
+  - `rx_manager.rs`：RX 节点注册表、1.5s 心跳超时 watchdog、50ms `ClockBeacon` 发送、`ClockPing` → `ClockPong` 精确外推响应、以及 `Register` / `AssignChannel` / `Ready` / `Telemetry` 控制面状态机。
+  - `wireless_tx.rs`：消费 `audio_rt::frame_ring` 12ch 逻辑总线与 `WirelessBatchMeta`，按 `packet_ms` 切片、PCM24/32/F32 编码、每槽位 `XorFecEncoder`、DSCP EF (`0xB8`) 高优先级 UDP 发包。
+  - `wired_driver.rs`：Linux PipeWire `RT_PROCESS` 有线主时钟驱动（混合模式）+ `TimerDriver` 单调定时器主时钟驱动（纯无线 / 无声卡模式）。
+  - `mod.rs`：`WaudioSyncOutput` 统一封装、`WaudioControlHandle` 与优雅停机。
+- 接入 `omniphony-renderer` CLI（最小侵入，零破坏现有契约测试）：
+  - `src/cli/command.rs`：新增 `OutputBackend::Waudio`（`--output-backend waudio`）与 `--waudio-config <PATH>`。
+  - `src/cli/decode/session_run.rs` & `src/cli/sync_host/controls.rs` & `src/cli/sync_host/mod.rs`：新增 `OutputKind::Waudio` 与 `DeviceOutput::Waudio`，复用 `OutputCore` / `SourceTap` / `SyncTelemetry` 完整链路。
+- **验收结果**：
+  - `cargo test -p audio_output --test waudio_backend --test realtime_callbacks`：**8/8 通过**（精确验证 100/110 样本有线对齐延迟、Seqlock 外推精度、50,000 次三缓冲并发零撕裂、以及真实 UDP 闭环 Register → AssignChannel → Ready → Audio/FEC 收包 → ClockPing/Pong）。
+  - `cargo test --bin orender`（75/75）、`--test host_parity`（3/3）、`--test file_render`（3/3）：全部通过，无回归。
+  - `cargo test --test waudio_cli`：**1/1 通过**（真实启动 `orender` 加载 `reference_bridge` 渲染 `spatial-demo.wav` 为 7.1.4 并通过 WAudio 输出合法 PCM24 UDP 音频包 + XOR FEC 包）。
+- **下一步**：进入 **M3**，新建 `waudio_rx_sim` crate（UDP 收包 + XOR FEC 恢复 + Min-RTT 时钟同步滤波 + PTS Jitter Buffer + `DriftResampler` PI 锁相），并做多节点闭环同步误差测试。
+

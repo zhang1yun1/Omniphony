@@ -237,6 +237,9 @@ dependencies = [
  "parking_lot",
  "pipewire",
  "serde",
+ "serde_yaml_ng",
+ "socket2",
+ "waudio_proto",
 ]
 
 [[package]]
@@ -1594,6 +1597,7 @@ dependencies = [
  "spdif",
  "sys",
  "vergen-gitcl",
+ "waudio_proto",
 ]
 
 [[package]]
@@ -2683,6 +2687,10 @@ checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "waudio_proto"
+version = "0.1.0"
 
 [[package]]
 name = "web-sys"

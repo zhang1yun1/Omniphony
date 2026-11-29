@@ -55,20 +55,32 @@ fn resolve_output(
     file: Option<String>,
     format: Option<&str>,
 ) -> OutputKind {
-    let to_file = match backend.map(|b| b.trim().to_ascii_lowercase()).as_deref() {
-        Some("file") => true,
-        Some("device" | "pipewire") => false,
-        _ => matches!(launch, OutputKind::File { .. }),
-    };
-    if !to_file {
-        return OutputKind::Device;
+    match backend.map(|b| b.trim().to_ascii_lowercase()).as_deref() {
+        Some("file") => {}
+        Some("device" | "pipewire") => return OutputKind::Device,
+        Some("waudio") => {
+            let config_path = match launch {
+                OutputKind::Waudio { config_path } => config_path.clone(),
+                _ => std::env::var_os("WAUDIO_CONFIG").map(std::path::PathBuf::from),
+            };
+            return OutputKind::Waudio { config_path };
+        }
+        _ => match launch {
+            OutputKind::Device => return OutputKind::Device,
+            OutputKind::Waudio { config_path } => {
+                return OutputKind::Waudio {
+                    config_path: config_path.clone(),
+                };
+            }
+            OutputKind::File { .. } => {}
+        },
     }
     let (launch_file, launch_format) = match launch {
         OutputKind::File {
             destination,
             format,
         } => (Some(destination.as_str()), *format),
-        OutputKind::Device => (named_file, FileSinkFormat::RawF32),
+        OutputKind::Device | OutputKind::Waudio { .. } => (named_file, FileSinkFormat::RawF32),
     };
     OutputKind::File {
         destination: file

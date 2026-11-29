@@ -53,6 +53,7 @@ runtime_control = { path = "runtime_control" }
 script_backend = { path = "script_backend" }
 spdif = { version = "0.1.0", path = "spdif" }
 sys = { path = "sys" }
+waudio_proto = { version = "0.1.0", path = "waudio_proto" }
 
 # Third-party crates.
 abi_stable = "0.11"
@@ -140,6 +141,7 @@ rosc.workspace = true
 # host options schema.
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+waudio_proto.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
