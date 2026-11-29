@@ -2693,6 +2693,23 @@ name = "waudio_proto"
 version = "0.1.0"
 
 [[package]]
+name = "waudio_rx_sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audio_output",
+ "audio_rt",
+ "audio_sync",
+ "clap",
+ "env_logger",
+ "libc",
+ "log",
+ "parking_lot",
+ "pipewire",
+ "waudio_proto",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -491,3 +491,21 @@ waudio:
   - `cargo test --test waudio_cli`：**1/1 通过**（真实启动 `orender` 加载 `reference_bridge` 渲染 `spatial-demo.wav` 为 7.1.4 并通过 WAudio 输出合法 PCM24 UDP 音频包 + XOR FEC 包）。
 - **下一步**：进入 **M3**，新建 `waudio_rx_sim` crate（UDP 收包 + XOR FEC 恢复 + Min-RTT 时钟同步滤波 + PTS Jitter Buffer + `DriftResampler` PI 锁相），并做多节点闭环同步误差测试。
 
+### 2026-11-29 — M3：`waudio_rx_sim` Linux 模拟 RX 端与闭环同步验证（✅ 已完成）
+- 新增 crate `omniphony-renderer/waudio_rx_sim`（`MIT OR Apache-2.0`，同时提供库与 `waudio-rx-sim` CLI 可执行程序，零新增第三方依赖）：
+  - `src/clock_sync.rs`：`ClockTracker` 支持模式 B（20 点滑动窗口 Min-RTT 滤波，5 μs 容差内优先取最新样本消除干净网络下的窗口滞后）与模式 A（`ClockBeacon` Wi-Fi 硬件 TSF 映射）。
+  - `src/jitter_buf.rs`：`PtsJitterBuffer`（2 的幂次按绝对 `pts_samples` 标签索引，天然处理乱序/重复包，对未被 FEC 恢复的空洞执行尾样本指数衰减 PLC 防咔哒）。
+  - `src/pll.rs`：`RxSyncEngine` 精确 PTS 起播对齐（`< 1` 采样点初始误差）+ 临界阻尼二阶 PI 伺服（`ζ = 0.707`，±300 ppm 限幅）+ 复用 `audio_rt::DriftResampler`（64-tap Kaiser windowed-sinc）+ 5ms 软斜坡静音保护与 >5ms 严重失步重锁。
+  - `src/net.rs`：`RxNetThread` 完整实现 `Register → AssignChannel → Ready`、`AudioPacket`/`AudioFecPacket` 接收与 `XorFecDecoder` 恢复、100ms `ClockPing/Pong`、250ms `Telemetry` 回报 TX、以及 TX `session_id` 变更自动复位。
+  - `src/playback.rs`：Linux PipeWire 实时播放输出（支持单声道与立体声镜像试听）+ 无头 `NullTimerPlayback`（支持注入任意 `--crystal-drift-ppm` 模拟晶振偏差）。
+  - `src/main.rs`：`waudio-rx-sim` 命令行工具（可直接部署到局域网树莓派 / Linux 主机连接 5GHz AP 做真机实测）。
+- **验收结果**：
+  - `cargo test -p waudio_rx_sim`：**4/4 全部通过**：
+    1. `clock_tracker_min_rtt_rejects_wifi_queue_spikes`：注入 5ms / 12ms 非对称 Wi-Fi 排队尖峰，Min-RTT 时间误差 **< 50 μs**。
+    2. `pi_servo_locks_two_drifting_rx_nodes_within_100us_steady_state`：30 秒确定性异步物理时钟仿真，RX-A（+50 ppm）与 RX-B（-50 ppm，相差 100 ppm）稳态单点误差 **< 20 μs**、节点间同步误差 **< 30 μs**（远优于 `< 0.1 ms` 目标），PI 积分器精确收敛至 `-50 ppm` / `+50 ppm`，0 欠载、0 重锁。
+    3. `packet_loss_recovered_via_xor_fec_without_jitter_underrun`：12.5% 丢包下经 XOR FEC 100% 位精确恢复，0 缺失采样。
+    4. `live_tx_and_two_rx_sim_nodes_lock_and_report_telemetry_over_real_udp`：真实 `WaudioSyncOutput` TX + 2 个 `waudio_rx_sim`（+25 ppm / -25 ppm）经本机 UDP 自动注册、锁定并向 TX 持续上报遥测。
+  - `cargo clippy -p waudio_rx_sim --no-deps --all-targets -- -D warnings`：**0 warnings**。
+  - `cargo build -p waudio_rx_sim --bin waudio-rx-sim`：构建通过。
+- **下一步**：进入 **M4**（7.1.4 完整示例配置、热重分配/故障恢复/多节点并发闭环测试、TrueHD + PipeWire 实机联调手册）与 **M5**（`waudio_proto` C 头文件生成 + Rust/C ABI 校验测试 + ARM64 交叉编译就绪）。
+
