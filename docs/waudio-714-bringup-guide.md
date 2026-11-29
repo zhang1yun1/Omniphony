@@ -93,3 +93,23 @@ state=LOCKED rx_pkts=250 lost=0 fec_rec=0 buf=1918smp phase_err=+12.4us drift=-1
    - 若**有线比无线晚** $\Delta t$，减小 `wired_align_offset_ms: -Δt`。
 4. 重新录回验证两路脉冲峰值重合在 **±5 样本（< 0.1 ms）** 以内即完成传输层对齐。
 5. 传输层对齐完成后，再使用 REW + UMIK-1 麦克风测量房间 12 只音箱的声学距离 `delay_ms` 与单声道 FIR 房间校正滤波器 `correction_filter`（填入 `layouts/7.1.4.yaml`，详见 [`docs/output-correction.md`](output-correction.md)）。
+
+---
+
+## 5. 嵌入式 RX 固件与 ARM64 TX 移植指引
+
+### 5.1 嵌入式 RX 固件接入 `waudio_proto.h`（ESP32-C5 / Cortex-M / RISC-V）
+- 直接将 [`omniphony-renderer/waudio_proto/include/waudio_proto.h`](../omniphony-renderer/waudio_proto/include/waudio_proto.h) 拷贝进固件工程（`MIT OR Apache-2.0`，零第三方依赖、零堆分配、C99/C++11 兼容，已通过 `gcc -std=c11 -Werror` 与 `g++ -std=c++17 -Werror` 的 Rust ↔ C 双向 ABI 自动化校验）。
+- 接收路径建议：
+  1. 用 `waudio_parse_audio_packet()` / `waudio_parse_audio_fec_packet()` 零拷贝解包，利用 `waudio_pcm24_to_i32(p) << 8` 直接将 3 字节打包 PCM24 转为 32-bit MSB 对齐 I2S DMA 样本（无 FPU 芯片零浮点开销）。
+  2. 同步优先使用硬件 Wi-Fi TSF（`esp_wifi_get_tsf_time()`）配合 `waudio_parse_clock_beacon()`，无 TSF 时使用 `waudio_encode_clock_ping()` + `waudio_parse_clock_pong()` 跑 Min-RTT 滤波（参考 `waudio_rx_sim/src/clock_sync.rs`）。
+  3. 硬件故障引脚（TAS5825M FAULT / 过温 / 欠压）触发时，立刻拉低硬件静音脚，并在 `waudio_encode_ctrl_telemetry()` 中上报非零 `amp_fault`，TX 会同步锁存 Fault 状态并停止音频发送。
+
+### 5.2 TX 编译至 ARM64 Linux SoC（`aarch64-unknown-linux-gnu`）
+在目标 ARM64 板卡（如 RK3588 / 树莓派 5）本机安装 Rust ≥ 1.89 与 `libpipewire-0.3-dev` 后直接编译：
+```bash
+cd omniphony-renderer
+cargo build --release --bin orender -p waudio_rx_sim --bin waudio-rx-sim
+```
+若使用板载 PCM3168A（8 路 TDM8 DAC），在设备树配好 ALSA TDM8 设备并由 PipeWire `Pro Audio` 接管后，将其 `node.name` 填入 `waudio-7.1.4-tv.yaml` 的 `wired_device` 即可无缝切换；后续若需绕过 PipeWire 直驱 ALSA DMA，只需在 `audio_output/src/sync_output/waudio/wired_driver.rs` 中新增一个 `AlsaTdmDriver` 变体驱动同一个 `WaudioRtProcessor`，上层全部代码保持不变。
+

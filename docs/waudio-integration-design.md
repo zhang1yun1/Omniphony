@@ -523,3 +523,16 @@ waudio:
   - `cargo clippy -p waudio_rx_sim --no-deps --all-targets -- -D warnings`：0 warnings。
 - **下一步**：进入 **M5**，冻结 `waudio_proto` v1 C99 嵌入式头文件（`waudio_proto/include/waudio_proto.h`），编写 Rust ↔ C（`gcc` 编译运行）跨语言 ABI 与编解码一致性测试，并补齐 ARM64 交叉编译说明。
 
+### 2026-11-29 — M5：嵌入式 C99 协议头文件与跨语言 ABI 验证（✅ 软件端已完成）
+- 新增嵌入式独立头文件 `omniphony-renderer/waudio_proto/include/waudio_proto.h`（`MIT OR Apache-2.0`，C99/C++11 兼容，零外部依赖、零堆分配、`memcpy` 未对齐安全访问）：
+  - 定义 v1 全套 packed 报文结构体，并附 12 条编译期 `_Static_assert` / `static_assert` 精确字节尺寸校验；
+  - 提供全套收发辅助内联函数及零浮点 `waudio_pcm24_to_i32()` 符号扩展转换，可直接集成进 ESP32-C5 / Cortex-M / RISC-V 固件。
+- 新增跨语言 ABI 自动化测试 `omniphony-renderer/waudio_proto/tests/c_abi_interop.rs`：
+  - 测试中实时调用 `gcc -std=c11 -Wall -Wextra -Werror` 编译 C11 验证器，完成 **Rust → C**（Audio / AudioFec / PCM24 / ClockBeacon / ClockPong / AssignChannel）与 **C → Rust**（ClockPing / Register / Ready / Telemetry）双向字节级精确校验。
+- 在 `docs/waudio-714-bringup-guide.md` 补充 §5 嵌入式 RX 固件接入与 ARM64 SoC / TDM8 移植指引。
+- **验收结果**：
+  - `cargo test -p waudio_proto`：**8/8 全部通过**（含 `c99_header_matches_rust_wire_format_bidirectionally`）。
+  - `g++ -std=c++17 -Wall -Wextra -Werror` 头文件编译校验：**0 warnings**。
+  - `cargo clippy -p waudio_proto --all-targets -- -D warnings`：**0 warnings**。
+- **当前总状态**：M1–M5 全部软件基线、协议、TX 混合后端、RX 模拟端、7.1.4 配置与跨语言 C ABI 已全部落地并通过自动化验证，待在原生 Linux 物理机 + 5GHz AP + 多声道声卡/硬件 RX 上开展真实声学与 RF 实测。
+
