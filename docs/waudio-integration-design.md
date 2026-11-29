@@ -1,0 +1,475 @@
+# WAudio × Omniphony 代码集成与协议设计文档
+
+**版本：** 1.0  
+**日期：** 2026-11-29  
+**状态：** 设计基线（用于分阶段代码实施）  
+**前置文档：** [`WAudio_Architecture_Design.md`](../WAudio_Architecture_Design.md)
+
+---
+
+## 1. 目标与边界
+
+本文档定义如何将 **WAudio 无线家庭影院混合输出架构（7.1.4，12 声道有线+无线混合）** 集成到 **Omniphony (`omniphony-renderer`)** 中，使其既能复用 Omniphony 完整的空间音频处理链路，又满足 WAudio 的硬实时同步、低抖动传输和硬件安全静音要求。
+
+### 1.1 职责划分（Omniphony 复用 vs WAudio 自研）
+
+| WAudio TX 子系统 | 实现归属 | Omniphony 现有模块 / 新增模块 |
+| :--- | :--- | :--- |
+| 媒体播放与解码（TrueHD / E-AC-3 / DTS-HD / IAMF） | 复用 Omniphony | `mpv-omniphony` 或独立 `orender`（PipeWire 虚拟 IEC 61937 Sink）+ `harletty-bridge` |
+| 7.1.4 空间渲染（VBAP / Volumetric / Lua 后端） | 复用 Omniphony | `omniphony-renderer/renderer/src/spatial_renderer/` |
+| 低音管理（Bass Management / 分频） | 复用 Omniphony | `omniphony-renderer/renderer/src/crossover/` |
+| 单声道增益 / FIR 房间声学校正 / 声学距离延迟 | 复用 Omniphony | `renderer/src/output_correction.rs`、`delay_line.rs`（上限 `MAX_DELAY_MS = 250.0` ms） |
+| 声学扫频测量与 3D 监控 UI | 复用 Omniphony | `renderer/src/measurement.rs`、`omniphony-studio-egui` |
+| 上游源时钟伺服与重采样 | 复用 Omniphony | `audio_output/src/sync_output/core.rs`（`OutputCore`）、`audio_sync`、`audio_rt` |
+| **12ch 逻辑总线 → 物理有线/无线路由与有线对齐延迟** | **新增（WAudio）** | `audio_output/src/sync_output/waudio/router.rs` |
+| **Audio Master Clock 统一时间轴** | **新增（WAudio）** | `audio_output/src/sync_output/waudio/clock.rs` |
+| **无线音频分包、FEC、平滑发送、时钟信标与 RX 节点管理** | **新增（WAudio）** | `waudio_proto/`、`audio_output/src/sync_output/waudio/{wireless_tx,rx_manager}.rs` |
+| **Linux 模拟 RX 客户端（原型同步验证用）** | **新增（WAudio）** | `waudio_rx_sim/`（先验证算法，后续移植至 RX MCU 固件） |
+
+### 1.2 核心设计约束
+
+1. **RT 回调铁律**：Audio Master RT 回调线程内**严禁堆分配、严禁锁竞争、严禁网络/文件 I/O 阻塞**。
+2. **单一主时钟域**：有线模式以 TX 本地有线 DAC 硬件 DMA（原型阶段为 PipeWire `RT_PROCESS`）作为唯一 `Audio Master Clock`；纯无线模式退回单调定时器时钟（`timerfd` + `CLOCK_MONOTONIC`）。
+3. **两层延迟解耦**：
+   - `renderer` 内的每声道 `delay_ms` 仅负责**房间声学距离对齐**；
+   - `WaudioRouter` 内的有线对齐延迟仅负责**介质传输延迟对齐**（使有线路径匹配无线 Jitter Buffer + 空口延迟）。
+4. **安全静音优先**：启动、路由热切换、节点失联、严重失步时，均采用软斜坡静音/恢复机制，防止直推后级产生爆音。
+
+---
+
+## 2. Crate 与目录结构规划
+
+在 `omniphony-renderer/` workspace 下新增以下模块，并对现有文件做最小侵入扩展：
+
+```text
+omniphony-renderer/
+├── Cargo.toml                              # [修改] workspace 增加 waudio_proto、waudio_rx_sim
+├── waudio_proto/                           # [新增 crate] 线协议定义与编解码（轻量、零额外重依赖）
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs                          # 协议魔数、版本、LogicalChannel、公共头 CommonHeader
+│       ├── audio.rs                        # AudioPacket / AudioFecPacket 编解码与 XOR FEC 编解码器
+│       ├── sync.rs                         # ClockBeacon / ClockPing / ClockPong
+│       └── control.rs                      # Register / AssignChannel / Ready / Mute / Telemetry
+│
+├── waudio_rx_sim/                          # [新增 binary crate] Linux 模拟无线 RX 端（复用 audio_rt/audio_sync）
+│   ├── Cargo.toml
+│   └── src/
+│       ├── main.rs                         # CLI 参数（device_id、tx_addr、pipewire target、jitter_ms）
+│       ├── net.rs                          # UDP 接收、FEC 恢复、控制面心跳与遥测上报
+│       ├── clock_sync.rs                   # Min-RTT 滤波 + TSF 抽象 + 相位误差计算
+│       ├── jitter_buf.rs                   # 按 PTS 索引的样本级 Jitter Buffer
+│       └── playback.rs                     # PipeWire 输出 + DriftResampler PI 锁相环
+│
+├── audio_output/
+│   ├── Cargo.toml                          # [修改] 依赖 waudio_proto、arc-swap（或自研无锁双缓冲）
+│   └── src/
+│       ├── control.rs                      # [修改] 支持 output_backend = "waudio" 及配置字段
+│       └── sync_output/
+│           ├── mod.rs                      # [修改] 导出 waudio 模块
+│           ├── device.rs                   # [修改] 扩展 SyncOutput 支持 WAudio 后端
+│           └── waudio/                     # [新增] TX 侧 WAudio 混合输出后端
+│               ├── mod.rs                  # WaudioSyncOutput 启停生命周期与外部控制句柄
+│               ├── config.rs               # WAudio 配置结构（YAML 解析与校验）
+│               ├── clock.rs                # MasterClockAnchor（无锁原子发布 master_sample_pos ↔ mono_ns）
+│               ├── router.rs               # RoutingSnapshot、WiredAlignDelayBank、RT 路由核心
+│               ├── wired_driver.rs         # 有线物理输出驱动（PipeWire / TimerFd 纯无线时钟源）
+│               ├── wireless_tx.rs          # 无锁消费无线 Ring、切片封包、XOR FEC、pacing UDP 发送
+│               └── rx_manager.rs           # RX 注册表、心跳超时检测、安全切道状态机、遥测聚合
+│
+├── host_audio/src/options.rs               # [修改] 注册 waudio 输出后端与配置选项
+└── src/cli/sync_host/mod.rs                # [修改] start_device() 根据 output_backend 路由到 WAudio
+```
+
+---
+
+## 3. 核心数据结构设计
+
+### 3.1 逻辑声道与物理输出资源
+
+```rust
+/// 固定 12 逻辑声道，索引顺序与 layouts/7.1.4.yaml 保持一致
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogicalChannel {
+    FL  = 0,
+    FR  = 1,
+    C   = 2,
+    LFE = 3,
+    BL  = 4,   // 对应 WAudio SBL
+    BR  = 5,   // 对应 WAudio SBR
+    SL  = 6,
+    SR  = 7,
+    TFL = 8,
+    TFR = 9,
+    TBL = 10,
+    TBR = 11,
+}
+
+pub const LOGICAL_CHANNELS: usize = 12;
+pub const MAX_WIRED_CHANNELS: usize = 8;
+pub const MAX_RX_NODES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RxOutputMode {
+    Line  = 0,
+    Power = 1,
+}
+```
+
+### 3.2 RT 无锁路由快照（`RoutingSnapshot`）
+
+控制面修改任何路由、静音或延迟参数时，构造新的 `RoutingSnapshot` 并通过原子指针发布；RT 回调线程每周期无锁读取快照：
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub struct WiredSlot {
+    pub logical_ch: u8,          // 0..11
+    pub gain: f32,               // 线性增益
+    pub extra_delay_samples: u32,// 单通道微调延迟（相对 wired_align_delay_samples）
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WirelessSlot {
+    pub logical_ch: u8,          // 0..11
+    pub device_id: u64,          // 目标 RX 稳定唯一 ID
+    pub gain: f32,
+    pub muted: bool,
+    pub output_mode: RxOutputMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutingSnapshot {
+    pub generation: u64,
+    pub wired_sources: [Option<WiredSlot>; MAX_WIRED_CHANNELS],
+    pub wireless_sources: [Option<WirelessSlot>; MAX_RX_NODES],
+    /// 有线路径统一对齐延迟（样本数）：使有线与无线在空气中同时发声
+    pub wired_align_delay_samples: u32,
+    /// 无线包 PTS 相对当前 Master Clock 的提前量（样本数），通常 = JitterBuffer + 网络预算
+    pub wireless_lead_samples: u32,
+    /// 全局安全静音（上电/失步/切流保护）
+    pub master_mute: bool,
+}
+```
+
+### 3.3 有线对齐延迟组（`WiredAlignDelayBank`）
+
+- 构造时一次性分配固定缓冲：`MAX_WIRED_CHANNELS × (max_align_samples + 1)`（48 kHz 下 250 ms = 12,000 samples/ch，总计约 384 KB）。
+- 每个通道独立维护 `mute_ramp_gain: f32` 与目标静音状态，执行 **5 ms 线性淡出/淡入斜坡**（240 samples @ 48 kHz），避免路由变更或延迟跳变时出现直流冲击爆音。
+
+### 3.4 RT → Wireless TX 无锁传递结构
+
+复用 `audio_rt::frame_ring<f32>` 搬运无线声道 PCM（宽度固定为 `MAX_RX_NODES` 或活跃逻辑总线 `LOGICAL_CHANNELS`），并配对一个小型无锁元数据 SPSC 环传递精确的时钟与批次锚点：
+
+```rust
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WirelessBatchMeta {
+    /// 本批次第一帧对应的全局 Master Sample Index
+    pub master_sample_pos: u64,
+    /// 本批次第一帧对应的 CLOCK_MONOTONIC（纳秒）
+    pub mono_time_ns: u64,
+    /// 本批次帧数
+    pub frame_count: u16,
+    /// 对应的路由快照代数
+    pub routing_gen: u64,
+    /// 本批次生效的无线 PTS 提前量（样本数）
+    pub wireless_lead_samples: u32,
+    /// 当前活跃的无线槽位 bitmask（bit i 对应 wireless_sources[i]）
+    pub active_slot_mask: u16,
+}
+```
+
+> **选型建议**：将 `WirelessPcmRing` 设为固定 `LOGICAL_CHANNELS`（12 通道）写入经过 `OutputCore` 的逻辑总线，无线发送线程按 `RoutingSnapshot.wireless_sources` 按需抽取对应 `logical_ch` 打包发送。好处是：**RT 线程搬运开销固定且极小，且一个逻辑声道复制到多个无线 RX（如双无线低音炮）时在发送线程完成，零额外 Ring 带宽开销**。
+
+### 3.5 主时钟原子锚点（`MasterClockAnchor`）
+
+为了在 RT 线程发布时间锚点、同时由控制线程读取发 `ClockBeacon` 而不加锁，采用经典的 **Seqlock（顺序锁）** 结构：
+
+```rust
+pub struct MasterClockAnchor {
+    seq: AtomicU64, // 奇数表示正在写，偶数表示稳定可读
+    master_sample_pos: AtomicU64,
+    mono_time_ns: AtomicU64,
+    sample_rate_hz: AtomicU32,
+}
+```
+
+---
+
+## 4. 线程模型与实时数据流
+
+```text
+[Thread 0: orender_engine 解码与空间渲染线程] (Omniphony 原有)
+    │ 写入 12ch interleaved f32 → audio_rt::Producer<f32>
+    ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ [Thread 1: Audio Master RT 线程]  (SCHED_FIFO / PipeWire RT_PROCESS)       │
+│ 周期：硬件 DMA / PipeWire quantum（推荐 2ms 或 4ms，即 96/192 frames）      │
+│ 1. 读取底层设备 DeviceTiming (t_s, position_frames, heard_delay_s)          │
+│ 2. 将总传输对齐延迟累加进 timing.heard_delay_s（让 A/V Sync 自动补偿）        │
+│ 3. 调用 OutputCore::process(timing, &mut logical_scratch, 12)              │
+│ 4. 读取当前 RoutingSnapshot（无锁）                                          │
+│ 5. 有线通道 → WiredAlignDelayBank（对齐无线延迟 + 防爆音斜坡）→ 写有线缓冲    │
+│ 6. 无线通道 → 写 WirelessPcmRing(12ch) + WirelessMetaRing，非阻塞唤醒 T2    │
+│ 7. 更新 MasterClockAnchor (master_sample_pos, mono_time_ns)               │
+│ 8. master_sample_pos += frames                                            │
+└───────────────────────────────┬───────────────────────────────────────────┘
+                                │ (SPSC Lock-free Ring + eventfd/condvar)
+                                ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ [Thread 2: Wireless TX 发包线程]  (高优先级线程，建议 CPU 亲和性隔离)        │
+│ 1. 从 WirelessPcmRing 攒齐固定分包长度（默认 packet_ms = 4ms = 192 samples）│
+│ 2. 按活跃 wireless_sources 提取对应逻辑声道，转换格式（f32 → PCM24 packed） │
+│ 3. 封装 AudioPacket：seq++，pts = batch_master_pos + wireless_lead_samples│
+│ 4. 每 K=4 个音频包生成 1 个 AudioFecPacket（按字节异或 XOR 校验）            │
+│ 5. 使用 sendmmsg() + 轻微时间错峰（pacing）发送至各 RX，DSCP 标记 CS6/EF    │
+└───────────────────────────────────────────────────────────────────────────┘
+                                ▲  (读取最新在线 RX 端点快照)
+┌───────────────────────────────┴───────────────────────────────────────────┐
+│ [Thread 3: RX Manager & Clock Beacon 线程]  (普通线程，epoll / 定时轮询)    │
+│ 1. 每 50ms 从 MasterClockAnchor 采样并广播/单播 ClockBeacon                 │
+│ 2. 响应 RX 的 ClockPing → 立即回 ClockPong（尽量靠近网卡收包时间戳）         │
+│ 3. 维护 RX 节点状态机（Offline → Registered → Buffering → Ready → Fault）  │
+│ 4. 心跳超时检测（>500ms 无遥测 → 标记掉线并更新 RoutingSnapshot 停止发流）   │
+│ 5. 执行安全动态换道：Mute旧声道 → 下发 AssignChannel → 等 Ready → PTS 恢复  │
+│ 6. 汇总各 RX 丢包/FEC恢复/水位/相位误差/温度，供日志与后续 OSC/Studio 展示   │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+### 4.1 两种驱动模式（有线混合 vs 纯无线）
+
+- **混合模式（存在至少 1 路有线输出，默认）**：`Thread 1` 由 PipeWire（MVP 阶段）或 ALSA TDM8 DMA（ARM SoC 阶段）的硬件回调驱动，有线 DAC 晶振即全系统唯一主时钟。
+- **纯无线模式（0 路有线输出）**：`Thread 1` 由 Linux `timerfd`（`CLOCK_MONOTONIC`，每 4ms 触发一次）生成合成 `DeviceTiming`，驱动 `OutputCore::process` 与 `MasterClockAnchor`，其余线程零改动。
+
+### 4.2 安全动态重分配状态机（对应 WAudio §3.1 & §12.3）
+
+当用户将某个 RX 从 `SL` 改配为 `TFL`，或更改 `LINE / POWER` 模式时：
+1. TX 构造新 `RoutingSnapshot`：先将该 RX 槽位 `muted = true`（若涉有线通道亦先 `muted = true`），等待至少 10 ms 完成软淡出。
+2. TX 向 RX 发送 `Control::AssignChannel { device_id, logical_ch, output_mode, enable_at_pts: 0 }`（此时 RX 硬件保持静音、清空旧 Jitter Buffer、切换 LINE/POWER 路径并等待功放/DAC 稳定）。
+3. RX 稳定后回复 `Control::Ready { device_id, assigned_ch }`。
+4. TX 选定未来安全切换点 `target_pts = current_master_pos + wireless_lead_samples + 4800`（约 +100 ms），将新槽位 `muted = false` 生效并携带 `KEY_PTS_ENABLE` 标志通知 RX 在 `target_pts` 同步解除静音。
+
+---
+
+## 5. `waudio_proto` 二进制线协议规范
+
+- **字节序**：全协议统一 **Little-Endian**。
+- **UDP 端口约定**（可配置）：
+  - `51000`：音频数据流（`AudioPacket` / `AudioFecPacket`），建议 Socket 设置 `IP_TOS = 0xB8`（DSCP EF，映射 Wi-Fi WMM `AC_VO` 队列）。
+  - `51001`：时钟同步（`ClockBeacon` / `ClockPing` / `ClockPong`），高优先级。
+  - `51002`：控制与遥测（`ControlPacket`）。
+
+### 5.1 公共包头 `CommonHeader`（16 Bytes）
+
+| 偏移 | 类型 | 字段 | 说明 |
+| :---: | :--- | :--- | :--- |
+| `0..2` | `u16` | `magic` | 固定 `0x5741`（ASCII `"WA"`） |
+| `2` | `u8` | `version` | 协议版本，当前为 `1` |
+| `3` | `u8` | `packet_type` | `1`=Audio，`2`=AudioFec，`3`=ClockBeacon，`4`=ClockPing，`5`=ClockPong，`6`=Control |
+| `4..6` | `u16` | `flags` | `bit0`: MUTE，`bit1`: STREAM_RESET，`bit2`: ROUTE_CHANGE，`bit3`: KEY_PTS_ENABLE |
+| `6..8` | `u16` | `payload_len` | 紧随扩展头之后的负载字节数 |
+| `8..16` | `u64` | `session_id` | TX 进程每次启动生成的随机 64-bit ID（RX 用于识别 TX 重启） |
+
+### 5.2 音频数据包 `AudioPacket`（`packet_type = 1`，扩展头 24 Bytes）
+
+| 偏移 | 类型 | 字段 | 说明 |
+| :---: | :--- | :--- | :--- |
+| `16..24` | `u64` | `pts_samples` | 计划播放的全局主时钟绝对样本号 |
+| `24..28` | `u32` | `seq` | 针对目标节点的单调递增包序号 |
+| `28..32` | `u32` | `sample_rate` | 采样率（Hz，如 `48000`） |
+| `32` | `u8` | `logical_ch` | 逻辑声道 ID（`0..11`） |
+| `33` | `u8` | `sample_fmt` | `1`=PCM24_LE_PACKED（3B/sample，默认），`2`=PCM32_LE（4B），`3`=F32_LE（4B） |
+| `34..36` | `u16` | `sample_count` | 本包样本数（默认 4ms @ 48kHz = `192`；支持 2ms = `96`） |
+| `36..38` | `u16` | `fec_group_id` | 所属 FEC 组号（`0` 表示未开启 FEC） |
+| `38` | `u8` | `fec_index` | 组内数据包索引 `0..fec_k-1` |
+| `39` | `u8` | `fec_k` | 本组原始音频包总数 `K`（默认 `4`） |
+| `40..` | `[u8]` | `payload` | `sample_count × bytes_per_sample` 字节 PCM 数据 |
+
+> **带宽与 MTU 核算（默认 `4ms`、48 kHz、PCM24、`K=4` XOR FEC）**：
+> - 单音频包总长：`16 + 24 + (192 × 3) = 616 Bytes`（远低于 1500B MTU，零 IP 分片）。
+> - 单声道发包率：250 音频包/秒 + 62.5 FEC 包/秒 = **312.5 pps**。
+> - 8 路无线合计：原始净荷 9.22 Mbps，含 FEC + 包头约 **12.5 Mbps**，总包率 **2500 pps**（相较 2ms 无 FEC 单播的 4000 pps 显著降低空口竞争，同时获得 16ms 窗口内任意单包无损恢复能力）。
+
+### 5.3 前向纠错包 `AudioFecPacket`（`packet_type = 2`，扩展头 24 Bytes）
+
+| 偏移 | 类型 | 字段 | 说明 |
+| :---: | :--- | :--- | :--- |
+| `16..24` | `u64` | `base_pts_samples` | 该 FEC 组第 0 个包的 `pts_samples` |
+| `24..28` | `u32` | `base_seq` | 该 FEC 组第 0 个包的 `seq` |
+| `28..32` | `u32` | `sample_rate` | 采样率 |
+| `32` | `u8` | `logical_ch` | 逻辑声道 ID |
+| `33` | `u8` | `sample_fmt` | 采样格式 |
+| `34..36` | `u16` | `sample_count` | 每包样本数 |
+| `36..38` | `u16` | `fec_group_id` | 所属 FEC 组号 |
+| `38` | `u8` | `fec_k` | 本组涵盖的原始包数 `K` |
+| `39` | `u8` | `reserved` | 保留 `0` |
+| `40..` | `[u8]` | `xor_payload` | 组内 `K` 个原始包 `payload` 逐字节 XOR 结果 |
+
+### 5.4 时钟同步包（`packet_type = 3, 4, 5`）
+
+1. **`ClockBeacon`（`packet_type = 3`，TX 每 50ms 发出，扩展头 32 Bytes）**
+   - `beacon_seq: u32`
+   - `sample_rate: u32`
+   - `master_sample_pos: u64`（采样瞬间的 $S_{\text{tx}}$）
+   - `tx_mono_ns: u64`（采样瞬间的 TX `CLOCK_MONOTONIC`）
+   - `wifi_tsf_us: u64`（若可用则填 AP 硬件 TSF 微秒值，否则填 `0`）
+
+2. **`ClockPing`（`packet_type = 4`，RX 每 100ms 发给 TX，扩展头 16 Bytes）**
+   - `ping_seq: u32`
+   - `reserved: u32`
+   - `rx_tx_time_ns: u64`（RX 发出时刻 $t_1$）
+
+3. **`ClockPong`（`packet_type = 5`，TX 收到 Ping 立即回复，扩展头 40 Bytes）**
+   - `ping_seq: u32`
+   - `sample_rate: u32`
+   - `rx_tx_time_ns: u64`（原样回传 $t_1$）
+   - `tx_rx_time_ns: u64`（TX 收到 Ping 时刻 $t_2$）
+   - `tx_tx_time_ns: u64`（TX 发出 Pong 时刻 $t_3$）
+   - `tx_master_sample_pos_at_t2: u64`（通过 `MasterClockAnchor` 外推到 $t_2$ 瞬间的精确主样本号 $S_{\text{tx}}(t_2)$）
+
+### 5.5 控制与遥测包 `ControlPacket`（`packet_type = 6`）
+
+扩展头 12 Bytes（`cmd: u8`, `reserved: [u8; 3]`, `device_id: u64`）+ 定长命令体（或 JSON/CBOR，MVP 建议统一用固定二进制结构体以方便嵌入式直接复用）：
+
+| `cmd` | 方向 | 名称 | 核心字段 |
+| :---: | :---: | :--- | :--- |
+| `1` | RX → TX | `Register` | `fw_ver`, `caps_flags`, `max_rate`, `supported_modes`, `audio_udp_port` |
+| `2` | TX → RX | `AssignChannel` | `logical_ch`, `output_mode`, `target_jitter_ms`, `enable_at_pts` |
+| `3` | RX → TX | `Ready` | `assigned_ch`, `buffered_samples` |
+| `4` | TX → RX | `MuteControl` | `mute (bool)`, `at_pts` |
+| `5` | RX → TX | `Telemetry` | `seq_lost`, `fec_recovered`, `jitter_us`, `buf_level_samples`, `phase_err_us`, `drift_ppm_x10`, `temp_c`, `amp_fault` |
+
+---
+
+## 6. 多 RX `< 0.1ms` 同步算法设计
+
+### 6.1 时间对齐（计算任意 RX 本地时刻对应的 TX 主样本号）
+
+- **模式 A（硬件 Wi-Fi TSF 可用，最终嵌入式首选）**：
+  所有 RX 共享独立 AP 的硬件微秒时钟 `TSF_us`（节点间天然 `< 20 μs` 偏差）。RX 直接通过 `ClockBeacon` 建立线性映射：
+  $$S_{\text{target}}(T_{\text{tsf}}) = S_{\text{beacon}} + (T_{\text{tsf}} - T_{\text{tsf\_beacon}}) \cdot \frac{f_s}{10^6}$$
+- **模式 B（纯 UDP Min-RTT 滤波，Linux 模拟原型与通用回退）**：
+  RX 维护过去 20 次 `ClockPing/Pong`（2 秒窗口）的观测记录，取 **最小往返时间** $\text{RTT}_{\min} = \min((t_4 - t_1) - (t_3 - t_2))$ 对应的记录（滤除 Wi-Fi 排队毛刺），得到单向延迟估计与偏移：
+  $$t_{\text{tx}}(t_{\text{rx}}) = t_{\text{rx}} + \hat{\theta}, \quad S_{\text{target}}(t_{\text{rx}}) = S_{\text{tx}}(t_2) + (t_{\text{tx}}(t_{\text{rx}}) - t_2) \cdot \frac{f_s}{10^9}$$
+  随后用时间常数 ~2 s 的一阶低通 / 线性回归平滑 $\hat{\theta}$ 与时钟斜率 $\hat{\alpha}$。
+
+### 6.2 精确起播 + PI 采样时钟锁相
+
+1. **起播对齐**：RX 缓冲达到安全水位（如 30 ms）后，在下一个 I2S/PipeWire 回调周期预测本周期第 0 帧实际出声时刻对应的 $S_{\text{target}}$，计算与队首包 `pts_samples` 的整数样本差，精确填充前导静音或跳过多余旧样本，使初始相位误差 $< 1$ sample（`20.8 μs`）。
+2. **稳态锁相**：每个回调周期测量相位误差：
+   $$e = S_{\text{read\_pos}} - S_{\text{target}}$$
+   送入低带宽 PI 控制器（带宽 `0.05 ~ 0.1 Hz`，阻尼比 `0.707`），输出重采样率/时钟微调比：
+   $$r = 1.0 + \text{clamp}(K_p \cdot e + K_i \int e\,dt,\ -100\text{ ppm},\ +100\text{ ppm})$$
+   - 在 `waudio_rx_sim` 中直接喂给 Omniphony 现成的 `audio_rt::DriftResampler`；
+   - 在未来硬件 RX 中，优先调硬件 APLL/小数分频器，无 APLL 时执行定点 ASRC。
+3. **失步硬恢复**：当 $|e| > 240$ samples（5 ms）或连续欠载 > 3 周期时，立即执行 5 ms 淡出静音 → 触发故障标记 → 重新起播对齐 → 5 ms 淡入恢复，绝不做硬丢帧/插帧产生“咔哒”声。
+
+---
+
+## 7. Omniphony 现有模块配置与代码接入点
+
+### 7.1 `config.yaml` 扩展格式
+
+```yaml
+render:
+  output_backend: waudio
+  speaker_layout: /path/to/layouts/7.1.4.yaml
+
+waudio:
+  bind_addr: "0.0.0.0"
+  audio_port: 51000
+  clock_port: 51001
+  control_port: 51002
+  packet_ms: 4
+  fec_k: 4
+  wireless_jitter_ms: 40
+  wired_align_offset_ms: 0.0   # 额外有线硬件延迟微调（实测环回校准后填入）
+  wired_device: null           # PipeWire target node.name；null 表示纯无线模式或默认设备
+  wired_channels: 8
+  routes:
+    - { logical: FL,  target: wired,    channel: 0 }
+    - { logical: FR,  target: wired,    channel: 1 }
+    - { logical: C,   target: wired,    channel: 2 }
+    - { logical: LFE, target: wired,    channel: 3 }
+    - { logical: SL,  target: wireless, device_id: "0x0000000000000001", mode: power }
+    - { logical: SR,  target: wireless, device_id: "0x0000000000000002", mode: power }
+    - { logical: BL,  target: wireless, device_id: "0x0000000000000003", mode: power }
+    - { logical: BR,  target: wireless, device_id: "0x0000000000000004", mode: power }
+    - { logical: TFL, target: wireless, device_id: "0x0000000000000005", mode: power }
+    - { logical: TFR, target: wireless, device_id: "0x0000000000000006", mode: power }
+    - { logical: TBL, target: wireless, device_id: "0x0000000000000007", mode: power }
+    - { logical: TBR, target: wireless, device_id: "0x0000000000000008", mode: power }
+```
+
+### 7.2 精确改动点索引
+
+1. `omniphony-renderer/audio_output/src/control.rs`：
+   - 保持 `RequestedAudioOutputConfig::output_backend` 接受 `"waudio"`；
+   - 增加 `waudio_config_path: Option<String>`（或由 `config.yaml` 解析后传入）。
+2. `omniphony-renderer/host_audio/src/options.rs`：
+   - 在 `AUDIO_OUTPUT` 组把 `"waudio"` 加入 `output_backend` 允许列表，并暴露 `waudio_config`。
+3. `omniphony-renderer/audio_output/src/sync_output/device.rs`：
+   - 保持现有 `PipewireSyncOutput` / `CpalSyncOutput` 不变；
+   - 提供 `WaudioSyncOutput` 并复用相同的 `is_streaming()` / `refusal()` 监控接口。
+4. `omniphony-renderer/src/cli/sync_host/mod.rs`：
+   - 在 `start_device()`（约 L1568）根据 `output_backend == Waudio` 分支启动 `WaudioSyncOutput`，并将已协商的 `OutputCore` 交给它驱动。
+
+---
+
+## 8. 分阶段实施路线图与验收标准
+
+后续开发严格按以下 5 个里程碑推进，每一阶段均可独立编译、测试和验收：
+
+| 阶段 | 核心交付物 | 量化验收标准 |
+| :--- | :--- | :--- |
+| **M1：线协议与 FEC 基石** | 新建 `waudio_proto` crate（全部报文结构、编解码、PCM24 打包、XOR FEC 恢复器） | `cargo test -p waudio_proto` 全部通过：往返编解码零拷贝/精确字节长、随机丢 1/4 包 100% 位精确恢复、越界/坏魔数安全拒绝 |
+| **M2：TX 侧 WAudio 后端核心** | 在 `audio_output/src/sync_output/waudio/` 实现 `MasterClockAnchor`、`RoutingSnapshot`、`WiredAlignDelayBank`、`wireless_tx`、`rx_manager` 与 `WaudioSyncOutput`，并接入 `sync_host` | 1. 无硬件 RX 时，有线通道正常播放 `spatial-demo.wav` 且延迟对齐精确；<br>2. RT 路径通过无堆分配/无锁自检测试；<br>3. `orender --output-backend waudio` 正常发出符合协议的 UDP 音频包与 ClockBeacon |
+| **M3：Linux 模拟 RX 与闭环同步** | 新建 `waudio_rx_sim`（UDP 收包 + FEC 恢复 + Min-RTT 时钟跟踪 + PTS Jitter Buffer + `DriftResampler` PI 锁相 + PipeWire 输出） | 本机环回与局域网 Wi-Fi 环境下：<br>1. 模拟 1~4 个 RX 节点同时运行 > 1 小时零欠载；<br>2. 脉冲对齐实测：多 RX 间稳态同步误差 **< 0.1 ms**，有线与无线对齐误差 **< 0.2 ms**；<br>3. 人为注入 5% 随机丢包无明显爆音/断流 |
+| **M4：TrueHD 7.1.4 全链路联调** | 结合 `harletty-bridge` + PipeWire 虚拟 IEC 61937 Sink（或 `mpv-omniphony`）播放真实 TrueHD Atmos 7.1.4 电影 + Studio 3D 监控 + 房间 FIR 校正 | 1. 12 声道混合输出（有线+模拟无线）正确定位；<br>2. 切音轨/Seek/热重分配 RX 声道无爆音；<br>3. A/V Sync 自动补偿延迟，唇音同步正常 |
+| **M5：嵌入式硬件移植准备** | 冻结 `waudio_proto` v1 C 头文件、补充 TSF 硬件时间接入接口、将 `wired_driver.rs` 扩展原生 ALSA TDM8（PCM3168A）支持 | 生成 C 头文件与 Rust 协议 ABI 测试一致；ARM64 (`aarch64-unknown-linux-gnu`) 交叉编译通过 |
+
+---
+
+## 9. 工程与合规补充约定
+
+### 9.1 测试期无线路由器（AP 模式）调优基线
+原型阶段可直接使用普通 5GHz Wi-Fi 路由器切换为 AP 模式，千兆有线连接 TX 主机：
+- 仅开启 **5GHz** 独立专用 SSID，不接入日常手机/视频流量；
+- 信道固定在 **5.8GHz 非 DFS 频段（149 / 153 / 157 / 161）**，初期频宽固定 **20MHz**；
+- 开启 **WMM**（使音频 UDP 的 DSCP EF/CS6 映射至 `AC_VO` 队列），关闭节能/TWT 与自动跳频；
+- 优先推荐可刷 **OpenWrt** 的 Wi-Fi 6 路由器（如 MT7981 / MT7986），便于后续实测空口队列、调整 MAC 最大重传次数及读取硬件 TSF。
+
+### 9.2 开源协议与硬件量产边界
+- `waudio_proto` 采用宽松协议（`MIT OR Apache-2.0`），零外部依赖；独立实现的 RX 硬件与嵌入式固件仅通过 UDP 线协议通信，不链接 Omniphony GPL 代码，可独立商业化量产。
+- TX 侧基于 Omniphony 修改的部分遵循 `GPL-3.0-or-later` 开源发布。
+- RX 硬件仅处理标准线性 PCM，不捆绑第三方杜比解码桥、不使用 Dolby / Atmos / TrueHD 商标。
+
+### 9.3 开发环境分工
+- **WSL2（Debian 13）**：承担 M1、M2 全部开发/编译/单元测试，以及 M3 协议与算法仿真。
+- **原生 Linux 物理机**：承担 M3 真实 `< 0.1ms` 声卡环回与无线同步压测、M4 7.1.4 真机声卡播放、M5 ARM64/TDM8 硬件联调。
+
+---
+
+## 10. 实施进度日志
+
+### 2026-11-29 — 环境准备 & 仓库 Fork
+- 已在 GitHub Fork 仓库至 `https://github.com/zhang1yun1/Omniphony`（`origin` 指向 Fork，`upstream` 指向 `mgth/Omniphony`）。
+- 创建开发分支 `feat/waudio`。
+- WSL2（Debian 13 trixie, x86_64）工具链验证通过：`rustc 1.100.1`、`cargo 1.100.1`、`libpipewire-0.3 1.4.2`、`clang 19.1.7`。
+- 建立基线设计文档 `docs/waudio-integration-design.md`。
+
+### 2026-11-29 — M1：`waudio_proto` 线协议与 XOR FEC（✅ 已完成）
+- 新增零依赖 crate `omniphony-renderer/waudio_proto`（`MIT OR Apache-2.0`）：
+  - `src/lib.rs`：`CommonHeader`（16B）、`LogicalChannel`（12ch + 别名解析）、`SampleFormat`（PCM24 packed / PCM32 / F32 编解码与防溢出/NaN 保护）、`RxOutputMode`、`PacketType`、`flags`、`ProtoError`。
+  - `src/audio.rs`：`AudioHeader`（24B）、`AudioFecHeader`（24B）、零拷贝 `decode_audio_packet` / `decode_audio_fec_packet`、`XorFecEncoder`（无堆分配增量 XOR）、`XorFecDecoder`（多组乱序单包无损恢复）。
+  - `src/sync.rs`：`ClockBeacon`（48B）、`ClockPing`（32B）、`ClockPong`（56B）。
+  - `src/control.rs`：`ControlPacket`（`Register`、`AssignChannel`、`Ready`、`MuteControl`、`Telemetry`）。
+  - `tests/wire_tests.rs`：覆盖 4ms PCM24 精确 616B 线长验证、三格式边界/NaN 测试、全套时钟与控制报文往返、顺序/乱序单丢包 100% 恢复、双丢包防误恢复、包类型不匹配及损坏输入拒绝测试。
+- 注册进 `omniphony-renderer/Cargo.toml` workspace。
+- **验收结果**：
+  - `cargo test -p waudio_proto`：7/7 全部通过（0 failed）。
+  - `cargo clippy -p waudio_proto --all-targets -- -D warnings`：零警告通过。
+- **下一步**：进入 **M2**，在 `audio_output/src/sync_output/waudio/` 实现 TX 侧混合输出后端（`MasterClockAnchor`、`RoutingSnapshot`、`WiredAlignDelayBank`、`wireless_tx`、`rx_manager`、`WaudioSyncOutput`）并接入 `host_audio` 与 `sync_host`。
+

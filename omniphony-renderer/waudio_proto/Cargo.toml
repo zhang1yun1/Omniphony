@@ -1,0 +1,11 @@
+[package]
+name = "waudio_proto"
+version = "0.1.0"
+edition.workspace = true
+# Standalone wire protocol crate: permissively licensed so independent RX
+# firmware and third-party tools can implement the wire format cleanly.
+license = "MIT OR Apache-2.0"
+description = "WAudio binary wire protocol, PCM packing, clock sync, and XOR FEC"
+rust-version.workspace = true
+
+[dependencies]
