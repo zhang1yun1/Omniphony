@@ -555,3 +555,12 @@ waudio:
     - 稳态中后段（共享家用路由器 `rtt_jitter = 2.6~5.9 ms` 条件下）`phase_err` 收敛至 **`-17.4 μs ~ +64.2 μs`**（末帧 `+4.1 μs`），已达到 `< 0.1 ms` 工程验收量级。
 - **下一步**：可在原生物理机部署 `harletty-bridge` 进行 TrueHD 7.1.4 真实电影播放，或在局域网挂载多台 RX / 专用 5GHz AP 进行双通道脉冲声卡环回校准。
 
+### 2026-11-30 — TrueHD 真实电影全链路 5GHz Wi-Fi 6 双 RX 实测（✅ 已完成）
+- **解码桥部署**：下载并部署 `harletty/harletty-bridge v0.9.0`（`libharletty_dolby_bridge.so`、`libharletty_dts_bridge.so`、`libharletty_iamf_bridge.so`）至开发机 `~/.local/share/omniphony/lib/` 与物理机 `/usr/lib/orender/`（及 `/home/aguan/.local/share/omniphony/lib/`），两端 `orender check-bridges` 均成功加载全部 3 族解码桥（`bridge_api 0.6.x`）。
+- **真实 TrueHD 片源**：从蓝光原盘演示片 `TRUEHD-宝莱坞双雄之战：摩托车追逐.m2ts`（`stream 1`: 48 kHz 7.1 TrueHD，Dialnorm `-20 dBFS`）抽取 17 MB 裸 `.thd` 流。
+- **端到端真机无线链路**：开发机 TX（`orender` + `harletty-dolby-bridge 0.9.0` + 7.1.4 12 声道 VBAP + `WaudioSyncOutput` 4ms PCM24 + K=4 XOR FEC）→ 小米 5GHz 路由器 → 物理机 `192.168.31.37`（AX200 `wlp4s0` 并发运行 **RX-1 `FL` 实驱 PipeWire `ALC269VC` 声卡** + **RX-2 `C` 中置监控**），连续 20 秒共计 10,000 个音频包实测结果：
+  - **RX-1（`FL` → 物理机声卡实时播放）**：`rx_pkts=5001`、`lost=0`、**`fec_rec=1`（真实空口丢包被 XOR FEC 瞬间无感恢复）**、`realigns=0`；在共享家用路由器出现 `65.5 ms` RTT 拥塞尖峰（`rtt_jitter=65535us`）时，Min-RTT 滤波器成功免疫，稳态 `phase_err` 保持在 **`-58 μs ~ +57 μs`**（最低 `+6.1 μs`）。
+  - **RX-2（`C` → 同链路并发监控）**：`rx_pkts=4999`、`lost=0`、`realigns=0`，稳态 `phase_err` 保持在 **`+32.8 μs ~ +92.5 μs`**。
+  - **双节点间稳态同步误差**：实测约 `10 ~ 65 μs`（满足 WAudio `< 0.1 ms` 工程验收目标）。
+- **结论**：软件侧从 **TrueHD 软解 → 7.1.4 空间渲染 → WAudio 4ms/FEC 无线传输 → 多 RX 亚 0.1ms 锁相 → 物理声卡真实出声** 已在真实 5GHz Wi-Fi 6 空口上全链路闭环验证成功。
+
