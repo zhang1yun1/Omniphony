@@ -224,13 +224,14 @@ fn run_pw_rx(
                     let dest = unsafe {
                         std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut f32, frames * ch)
                     };
-                    let delay_s = if time.now > 0 && time.rate.denom != 0 {
-                        (time.buffered as f64 + frames as f64) / data.rate
-                            + time.delay as f64 * (time.rate.num as f64 / time.rate.denom as f64)
+                    let playout_ns = if time.now > 0 && time.rate.denom != 0 {
+                        let delay_s = (time.buffered as f64 + frames as f64) / data.rate
+                            + time.delay as f64 * (time.rate.num as f64 / time.rate.denom as f64);
+                        (time.now as u64).saturating_add((delay_s * 1e9) as u64)
                     } else {
-                        frames as f64 / data.rate
+                        let delay_s = frames as f64 / data.rate;
+                        mono_now_ns().saturating_add((delay_s * 1e9) as u64)
                     };
-                    let playout_ns = mono_now_ns().saturating_add((delay_s * 1e9) as u64);
                     data.engine
                         .set_muted(data.shared.muted.load(Ordering::Relaxed));
                     {

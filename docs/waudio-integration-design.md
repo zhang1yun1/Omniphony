@@ -536,3 +536,22 @@ waudio:
   - `cargo clippy -p waudio_proto --all-targets -- -D warnings`：**0 warnings**。
 - **当前总状态**：M1–M5 全部软件基线、协议、TX 混合后端、RX 模拟端、7.1.4 配置与跨语言 C ABI 已全部落地并通过自动化验证，待在原生 Linux 物理机 + 5GHz AP + 多声道声卡/硬件 RX 上开展真实声学与 RF 实测。
 
+### 2026-11-30 — 物理机原生环境部署与方案 A 真实 5GHz Wi-Fi 6 空口首测（✅ 已完成）
+- **测试物理机**（`192.168.31.37`，Debian 13 trixie `x86_64`，`6.12.118 PREEMPT_DYNAMIC`，12 核 / 15 GiB，Intel Wi-Fi 6 AX200 连 `Xiaomi_C336_5G` 5220 MHz 信道 44，Intel PCH `ALC269VC` 声卡）：
+  - 补装 `git`、`build-essential`、`pipewire`、`pipewire-audio`、`pipewire-pulse`、`wireplumber`、`alsa-utils`；启用 `aguan` 用户 `linger` 并启动 PipeWire 1.4.2 + WirePlumber 0.5.8。
+  - 原生 release 编译 `/opt/Omniphony/omniphony-renderer/target/release/{orender, waudio-rx-sim, libreference_bridge.so}`，并通过 `waudio_proto` 全套 8 个测试（含 C11 ABI 双向校验）。
+- **关键无线实测发现 1：AX200 `power_save` 对延迟抖动的决定性影响**
+  - 默认 `power_save on`：ping RTT `min=30.3 ms / avg=71.8 ms / max=110.7 ms / mdev=27.8 ms`；
+  - 执行 `iw dev wlp4s0 set power_save off` 后：ping RTT `min=4.6 ms / avg=5.9 ms / max=6.7 ms / mdev=0.58 ms`（**抖动降低 48 倍**，生产/原型 RX 固件必须禁用 Wi-Fi 节能模式）。
+- **方案 A 跨机真 5GHz Wi-Fi 6 实测与锁相环调优**（开发机 `192.168.31.219` TX `orender --output-backend waudio` → 经小米路由 5GHz Wi-Fi 6 空口 → 物理机 `192.168.31.37` `waudio-rx-sim` 实驱 PipeWire `ALC269VC` 声卡播放 7.1.4 渲染流）：
+  - **Run #1（初始参数：0.35 Hz PI + 原始 `mono_now_ns()`）**：16 秒 4001/4001 包 `lost=0`、`realigns=0`（成功抗住 42 ms 突发 Wi-Fi 尖峰），但因观测调度抖动被高带宽 `kp` 放大，`drift` 频繁触及 `±300 ppm` 限幅，`phase_err` 波动 `±484 μs`。
+  - **针对性代码优化**：
+    1. `waudio_rx_sim/src/playback.rs`：PipeWire 回调改用驱动 DLL 平滑后的 `pw_time.now` 替代毛躁的 `mono_now_ns()`；
+    2. `audio_output/src/sync_output/waudio/{router.rs, wired_driver.rs}`：TX `MasterClockAnchor` 优先采用驱动平滑时间戳 `timing.t_s`（且 `TimerDriver` 发布理想周期单调时间戳），消除 TX 线程唤醒抖动泄漏；
+    3. `waudio_rx_sim/src/{pll.rs, clock_sync.rs}`：将默认 PI 环路带宽调整至 `0.08 Hz`、`ClockTracker::smooth_alpha` 调整至 `0.05`。
+  - **Run #2（优化后复测，18 秒 4500/4500 包）**：
+    - `lost=0`（0% 丢包）、`realigns=0`、`buf ≈ 1820~2020 smp`（稳定在 38~42 ms）；
+    - `drift` 彻底脱离 ±300 ppm 限幅，平滑收敛在 `-60 ~ +56 ppm` 区间；
+    - 稳态中后段（共享家用路由器 `rtt_jitter = 2.6~5.9 ms` 条件下）`phase_err` 收敛至 **`-17.4 μs ~ +64.2 μs`**（末帧 `+4.1 μs`），已达到 `< 0.1 ms` 工程验收量级。
+- **下一步**：可在原生物理机部署 `harletty-bridge` 进行 TrueHD 7.1.4 真实电影播放，或在局域网挂载多台 RX / 专用 5GHz AP 进行双通道脉冲声卡环回校准。
+

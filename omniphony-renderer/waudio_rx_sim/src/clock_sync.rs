@@ -55,7 +55,7 @@ impl ClockTracker {
             anchor_rx_ns: 0.0,
             anchor_sample: 0.0,
             sample_rate_hz: 48_000,
-            smooth_alpha: 0.15,
+            smooth_alpha: 0.05,
             tsf_anchor: None,
         }
     }

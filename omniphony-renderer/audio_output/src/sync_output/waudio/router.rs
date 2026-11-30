@@ -320,8 +320,15 @@ impl WaudioRtProcessor {
         }
 
         // 2. Wireless output path (push 12ch logical bus + metadata lock-free).
+        // Prefer the driver's DLL-smoothed `timing.t_s` (monotonic seconds) over a
+        // raw wakeup `mono_now_ns()` so OS thread scheduling jitter does not leak
+        // into the TX MasterClockAnchor / ClockPong timestamps.
         let active_mask = routing.active_wireless_mask();
-        let now_ns = mono_now_ns();
+        let now_ns = if timing.t_s > 0.0 {
+            (timing.t_s * 1e9).round() as u64
+        } else {
+            mono_now_ns()
+        };
         if active_mask != 0 && written > 0 {
             if self.wireless_pcm_tx.free() >= written && self.wireless_meta_tx.free() >= 1 {
                 let pushed = self

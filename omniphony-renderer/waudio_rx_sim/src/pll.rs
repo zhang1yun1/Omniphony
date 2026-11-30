@@ -37,7 +37,9 @@ impl Default for RxSyncConfig {
         Self {
             sample_rate_hz: 48_000,
             max_cycle_frames: 2048,
-            loop_bandwidth_hz: 0.35,
+            // Low-bandwidth (0.08 Hz) critically-damped PI loop: rejects real
+            // Wi-Fi RTT and OS scheduling jitter without rail-hitting ASRC drift.
+            loop_bandwidth_hz: 0.08,
             min_start_buffer_ms: 20.0,
         }
     }

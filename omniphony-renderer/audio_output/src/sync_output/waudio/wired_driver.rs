@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 
+use super::clock::mono_now_ns;
 use super::router::WaudioRtProcessor;
-use crate::sync_output::clock::reference_now_s;
 use crate::sync_output::core::DeviceTiming;
 
 pub enum MasterDriverHandle {
@@ -56,12 +56,16 @@ impl TimerDriver {
             .spawn(move || {
                 streaming.store(true, Ordering::Relaxed);
                 let start = Instant::now();
+                let start_mono_ns = mono_now_ns();
                 let mut cycle_idx = 0u64;
                 let mut pos_frames = 0.0f64;
                 let mut dummy_wired = [];
 
                 while !shutdown.load(Ordering::Relaxed) {
-                    let t_s = reference_now_s();
+                    let ideal_elapsed_ns = ((cycle_idx as u128 * cycle_frames as u128)
+                        * 1_000_000_000u128
+                        / u128::from(sample_rate_hz)) as u64;
+                    let t_s = (start_mono_ns.saturating_add(ideal_elapsed_ns)) as f64 * 1e-9;
                     let timing = DeviceTiming {
                         t_s,
                         position_frames: pos_frames,
