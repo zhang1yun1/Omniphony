@@ -1,6 +1,7 @@
 //! RX audio output sinks: headless timer sink (for WSL2/CI/multi-node tests)
 //! and Linux PipeWire realtime playback sink (for real hardware speakers/headphones).
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -14,7 +15,8 @@ use crate::pll::{RxSyncConfig, RxSyncEngine};
 
 pub enum RxPlaybackHandle {
     NullTimer(NullTimerPlayback),
-    #[cfg(target_os = "linux")]
+    StdoutPcm(StdoutPcmPlayback),
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     Pipewire(PipewireRxPlayback),
 }
 
@@ -22,8 +24,82 @@ impl RxPlaybackHandle {
     pub fn join(&mut self) {
         match self {
             Self::NullTimer(n) => n.join(),
-            #[cfg(target_os = "linux")]
+            Self::StdoutPcm(s) => s.join(),
+            #[cfg(all(target_os = "linux", feature = "pipewire"))]
             Self::Pipewire(p) => p.join(),
+        }
+    }
+}
+
+/// Paced raw S16LE PCM writer to `stdout` (for piping directly into `aplay` on
+/// ALSA-only embedded Linux targets such as CoreELEC).
+pub struct StdoutPcmPlayback {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StdoutPcmPlayback {
+    pub fn start(
+        cfg: RxSyncConfig,
+        cycle_frames: usize,
+        stereo_mirror: bool,
+        shared: Arc<RxSharedState>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let cycle_frames = cycle_frames.max(32);
+        let channels = if stereo_mirror { 2usize } else { 1usize };
+        let period = Duration::from_secs_f64(cycle_frames as f64 / f64::from(cfg.sample_rate_hz));
+
+        let handle = thread::Builder::new()
+            .name("waudio-rx-stdout-pcm".into())
+            .spawn(move || {
+                let mut engine = RxSyncEngine::new(cfg);
+                let mut mono = vec![0.0f32; cycle_frames];
+                let mut bytes = vec![0u8; cycle_frames * channels * 2];
+                let mut stdout = std::io::stdout().lock();
+                let start = Instant::now();
+                let mut cycle = 0u64;
+
+                while !shutdown.load(Ordering::Relaxed) {
+                    let playout_ns = mono_now_ns();
+                    engine.set_muted(shared.muted.load(Ordering::Relaxed));
+                    {
+                        let clock = shared.clock.lock();
+                        let mut jitter = shared.jitter.lock();
+                        engine.process_cycle(playout_ns, &clock, &mut jitter, &mut mono);
+                    }
+                    *shared.sync_metrics.lock() = engine.metrics;
+
+                    for (i, &s) in mono.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        let le = q.to_le_bytes();
+                        for c in 0..channels {
+                            let off = (i * channels + c) * 2;
+                            bytes[off] = le[0];
+                            bytes[off + 1] = le[1];
+                        }
+                    }
+                    if stdout.write_all(&bytes).is_err() {
+                        shutdown.store(true, Ordering::Relaxed);
+                        break;
+                    }
+
+                    cycle += 1;
+                    let wake = start + period.mul_f64(cycle as f64);
+                    let now = Instant::now();
+                    if wake > now {
+                        thread::sleep(wake - now);
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            handle: Some(handle),
+        })
+    }
+
+    pub fn join(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
         }
     }
 }
@@ -87,12 +163,12 @@ impl NullTimerPlayback {
 
 /// Linux PipeWire realtime playback sink (duplicates mono RX audio to stereo
 /// or plays 1ch directly so it can be auditioned on any speaker/headphone).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub struct PipewireRxPlayback {
     handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 impl PipewireRxPlayback {
     pub fn start(
         cfg: RxSyncConfig,
@@ -136,7 +212,7 @@ impl PipewireRxPlayback {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 fn run_pw_rx(
     cfg: RxSyncConfig,
     target: Option<String>,

@@ -11,7 +11,7 @@ use clap::Parser;
 use waudio_proto::{DEFAULT_CLOCK_PORT, DEFAULT_CONTROL_PORT};
 use waudio_rx_sim::jitter_buf::DEFAULT_JITTER_CAPACITY;
 use waudio_rx_sim::net::{RxNetConfig, RxNetThread, RxSharedState};
-use waudio_rx_sim::playback::{NullTimerPlayback, RxPlaybackHandle};
+use waudio_rx_sim::playback::{NullTimerPlayback, RxPlaybackHandle, StdoutPcmPlayback};
 use waudio_rx_sim::pll::RxSyncConfig;
 
 #[derive(Debug, Parser)]
@@ -48,6 +48,10 @@ struct Args {
     /// Run headless timer sink instead of opening PipeWire audio output.
     #[arg(long)]
     null_output: bool,
+
+    /// Stream paced raw S16LE PCM to stdout (for piping into `aplay` on ALSA-only hosts).
+    #[arg(long)]
+    stdout_pcm: bool,
 
     /// Simulated RX crystal drift in ppm (only applies with `--null-output`).
     #[arg(long, default_value_t = 0.0)]
@@ -106,7 +110,15 @@ fn main() -> Result<()> {
         ..RxSyncConfig::default()
     };
 
-    let mut playback = if args.null_output {
+    let mut playback = if args.stdout_pcm {
+        RxPlaybackHandle::StdoutPcm(StdoutPcmPlayback::start(
+            sync_cfg,
+            192,
+            args.stereo_mirror,
+            Arc::clone(&shared),
+            Arc::clone(&shutdown),
+        )?)
+    } else if args.null_output {
         RxPlaybackHandle::NullTimer(NullTimerPlayback::start(
             sync_cfg,
             192,
@@ -115,7 +127,7 @@ fn main() -> Result<()> {
             Arc::clone(&shutdown),
         )?)
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
         {
             RxPlaybackHandle::Pipewire(waudio_rx_sim::playback::PipewireRxPlayback::start(
                 sync_cfg,
@@ -125,8 +137,9 @@ fn main() -> Result<()> {
                 Arc::clone(&shutdown),
             )?)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
         {
+            let _ = args.pw_target;
             RxPlaybackHandle::NullTimer(NullTimerPlayback::start(
                 sync_cfg,
                 192,

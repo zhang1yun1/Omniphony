@@ -564,3 +564,21 @@ waudio:
   - **双节点间稳态同步误差**：实测约 `10 ~ 65 μs`（满足 WAudio `< 0.1 ms` 工程验收目标）。
 - **结论**：软件侧从 **TrueHD 软解 → 7.1.4 空间渲染 → WAudio 4ms/FEC 无线传输 → 多 RX 亚 0.1ms 锁相 → 物理声卡真实出声** 已在真实 5GHz Wi-Fi 6 空口上全链路闭环验证成功。
 
+### 2026-12-01 — 独立 5.8GHz AP 音频专网与 ARM64 CoreELEC 真实嵌入式 RX 实测（✅ 已完成）
+- **物理机 TX 专用 AP 网络部署**（`192.168.31.37`）：
+  - `enp3s0`（有线直连专用 5.8GHz AP 路由器 `waudio_rx`，信道 149 / 5745 MHz）配置静态专网 `10.77.0.1/24`（`never-default yes`，不影响 `wlp4s0` 管理与外网）；
+  - 启用仅绑定 `enp3s0` 的 `dnsmasq` DHCP（`10.77.0.100–200`，不下发默认网关/DNS）；
+  - 持久化 `waudio-wifi-no-powersave.service` 开机关闭 `wlp4s0` Wi-Fi 节能。
+- **`waudio_rx_sim` 无 PipeWire 嵌入式适配与 ARM64 静态交叉编译**：
+  - `waudio_rx_sim/Cargo.toml`：将 `pipewire` 改为可选 feature（`default = ["pipewire"]`），支持 `--no-default-features` 零系统库依赖交叉编译；
+  - `waudio_rx_sim/src/{playback.rs, main.rs}`：新增 `--stdout-pcm`（按时钟节拍输出 S16LE RAW PCM 到 `stdout`，可直接管道对接 ALSA `aplay`）；
+  - 使用 `RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld"` 构建纯静态 `aarch64-unknown-linux-musl` 二进制（2.9 MB，零外部依赖）部署至 CoreELEC Amlogic ARM64 盒子 `/storage/waudio-rx-sim`。
+- **专用 5.8GHz AP 零干扰 TrueHD 真机实测**（物理机 TX `10.77.0.1` `orender` + `harletty-dolby-bridge 0.9.0` 渲染 `test_truehd.thd` → 独立 AP `waudio_rx` 5745 MHz → CoreELEC ARM64 盒子 `10.77.0.175` 并发运行 **RX-1 `FL` 经 `aplay` 直推 HDMI 电视出声** + **RX-2 `C` 中置监控**，22 秒共计 10,998 包）：
+  - **空口 RTT 抖动**：由共享家用路由的 `20~65.5 ms` 降至 **`1.2 ~ 2.9 ms`**，零拥塞尖峰；
+  - **丢包与重锁**：RX-1 `5499` 包 + RX-2 `5499` 包，**`lost=0`、`fec_rec=0`、`realigns=0`**；
+  - **稳态相位误差（t = 14–22 s）**：
+    - RX-1（`FL` → HDMI 电视）：**`-34.9 μs ~ +20.1 μs`**（最低 **`+0.8 μs`**）；
+    - RX-2（`C` → 监控）：**`-16.6 μs ~ +74.3 μs`**（最低 **`+2.0 μs`**）；
+    - **双节点间稳态差**：实测 **`1.2 μs ~ 26.7 μs`**（远优于 WAudio `< 0.1 ms` 工程目标），PI 环路自动锁定物理机与 Amlogic 盒子间真实晶振频偏（`~ -50 ppm`）。
+- **结论**：独立 5.8GHz AP + ARM64 无线 RX 的实测表现已全面超越架构设计一阶段验收指标，验证了 WAudio 无线同步方案的工程可行性。
+

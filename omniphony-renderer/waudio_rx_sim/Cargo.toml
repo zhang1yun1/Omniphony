@@ -10,6 +10,10 @@ rust-version.workspace = true
 name = "waudio-rx-sim"
 path = "src/main.rs"
 
+[features]
+default = ["pipewire"]
+pipewire = ["dep:pipewire"]
+
 [dependencies]
 anyhow.workspace = true
 audio_rt.workspace = true
@@ -21,7 +25,7 @@ parking_lot.workspace = true
 waudio_proto.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire.workspace = true
+pipewire = { workspace = true, optional = true }
 
 [dev-dependencies]
 audio_output.workspace = true
