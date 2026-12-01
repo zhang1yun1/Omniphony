@@ -588,4 +588,5 @@ waudio:
   - 支持自由配置 `--wired-channels`、`--wired-device`、`--rx-channel`、`--rx-extra`（附加监控节点）、`--align-offset-ms`（有线对齐无线延迟微调）、`--jitter-ms`、`--fec-k`、`--input`（自动识别 `.thd`/`.wav` 及 `.mkv`/`.m2ts` 实时 ffmpeg 解封装）与 `--seconds`（含 `Ctrl+C` 双端优雅清理）。
 - **真机混合模式冒烟实测**（`--mode hybrid --wired-channels FL,FR --rx-channel FL --seconds 10`）：
   - 物理机 PipeWire 有线 2ch 硬件主时钟 + CoreELEC HDMI 电视无线 `FL` 同步启动，10 秒 `2497` 包 `lost=0`、`realigns=0`，退出自动清理零残留进程。
+  - **CoreELEC Amlogic AUGE ALSA 路由踩坑记录**：`AML-AUGESOUND.conf` 中 `hdmi:CARD=AMLAUGESOUND,DEV=0` 指向 `device 0`（`SPDIF-B-dummy`，供直通透传用），而当前 `HDMITX Audio Source Select = Tdm_C` 实际由 `surround71:CARD=AMLAUGESOUND,DEV=0`（`device 3` → `i2s2hdmi`）向电视输出 PCM；已将脚本默认 `--rx-alsa` 修正为 `surround71:CARD=AMLAUGESOUND,DEV=0` 并通过 `dmesg` 确认 `hdmitx_audio_notify_callback` 正常触发。
 

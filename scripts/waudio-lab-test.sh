@@ -42,7 +42,7 @@ TX_AUDIO_USER="aguan"
 TX_AP_IP="10.77.0.1"
 RX_SSH="root@192.168.31.240"
 RX_AP_IP="10.77.0.175"
-RX_ALSA_DEV="hdmi:CARD=AMLAUGESOUND,DEV=0"
+RX_ALSA_DEV="surround71:CARD=AMLAUGESOUND,DEV=0"
 RX_DEVICE_ID="0x0000000000000001"
 RX2_DEVICE_ID="0x0000000000000002"
 
@@ -69,7 +69,7 @@ usage() {
   --tx-ap-ip <IP>              TX 专用 AP 口 IP (默认: 10.77.0.1)
   --rx-ssh <USER@HOST>         RX 盒子 SSH (默认: root@192.168.31.240)
   --rx-ap-ip <IP>              RX 专用 AP 口 IP (默认: 10.77.0.175)
-  --rx-alsa <DEV>              RX ALSA 输出设备 (默认: hdmi:CARD=AMLAUGESOUND,DEV=0)
+  --rx-alsa <DEV>              RX ALSA 输出设备 (默认: surround71:CARD=AMLAUGESOUND,DEV=0)
   -h, --help                   显示帮助
 EOF
 }
