@@ -582,3 +582,10 @@ waudio:
     - **双节点间稳态差**：实测 **`1.2 μs ~ 26.7 μs`**（远优于 WAudio `< 0.1 ms` 工程目标），PI 环路自动锁定物理机与 Amlogic 盒子间真实晶振频偏（`~ -50 ppm`）。
 - **结论**：独立 5.8GHz AP + ARM64 无线 RX 的实测表现已全面超越架构设计一阶段验收指标，验证了 WAudio 无线同步方案的工程可行性。
 
+### 2026-12-01 — 交互式混合/无线真机听音测试脚本（`scripts/waudio-lab-test.sh`）
+- 新增可执行脚本 `scripts/waudio-lab-test.sh`，一键联动物理机 TX（`192.168.31.37` / `10.77.0.1`）与 CoreELEC ARM64 RX（`192.168.31.240` / `10.77.0.175`）：
+  - 支持 `--mode hybrid`（物理机 PipeWire 有线 DAC 作为 Audio Master Clock 输出指定声道 + CoreELEC 电视无线输出）与 `--mode wireless`（纯无线）；
+  - 支持自由配置 `--wired-channels`、`--wired-device`、`--rx-channel`、`--rx-extra`（附加监控节点）、`--align-offset-ms`（有线对齐无线延迟微调）、`--jitter-ms`、`--fec-k`、`--input`（自动识别 `.thd`/`.wav` 及 `.mkv`/`.m2ts` 实时 ffmpeg 解封装）与 `--seconds`（含 `Ctrl+C` 双端优雅清理）。
+- **真机混合模式冒烟实测**（`--mode hybrid --wired-channels FL,FR --rx-channel FL --seconds 10`）：
+  - 物理机 PipeWire 有线 2ch 硬件主时钟 + CoreELEC HDMI 电视无线 `FL` 同步启动，10 秒 `2497` 包 `lost=0`、`realigns=0`，退出自动清理零残留进程。
+
