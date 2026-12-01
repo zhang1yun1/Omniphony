@@ -590,3 +590,13 @@ waudio:
   - 物理机 PipeWire 有线 2ch 硬件主时钟 + CoreELEC HDMI 电视无线 `FL` 同步启动，10 秒 `2497` 包 `lost=0`、`realigns=0`，退出自动清理零残留进程。
   - **CoreELEC Amlogic AUGE ALSA 路由踩坑记录**：`AML-AUGESOUND.conf` 中 `hdmi:CARD=AMLAUGESOUND,DEV=0` 指向 `device 0`（`SPDIF-B-dummy`，供直通透传用），而当前 `HDMITX Audio Source Select = Tdm_C` 实际由 `surround71:CARD=AMLAUGESOUND,DEV=0`（`device 3` → `i2s2hdmi`）向电视输出 PCM；已将脚本默认 `--rx-alsa` 修正为 `surround71:CARD=AMLAUGESOUND,DEV=0` 并通过 `dmesg` 确认 `hdmitx_audio_notify_callback` 正常触发。
 
+### 2026-12-01 — 三机联动实测（物理机有线 TX + 两台独立 CoreELEC ARM64 无线 RX）
+- **新增第二台物理无线 RX 盒子**：`root@192.168.1.3`（Amlogic `4.9.269 aarch64` 内核），无线 `wlan0` 接入 `waudio_rx` 5.8GHz AP 自动获取 `10.77.0.104/24`（信号 `-27 dBm`，`780/866 Mbps`，`Power save: off`，ping `min=2.47 ms / avg=3.69 ms`），成功部署纯静态 `aarch64-unknown-linux-musl` 版 `/storage/waudio-rx-sim`（跨 4.9 / 5.15 内核零依赖通用）。
+- **升级 `scripts/waudio-lab-test.sh` 支持双物理无线 RX 并发联动**：
+  - 新增 `--rx2-channel`、`--rx2-ssh`（默认 `root@192.168.1.3`）、`--rx2-ap-ip`（默认 `10.77.0.104`）、`--rx2-alsa`（默认 `hdmi:CARD=AMLAUGESOUND,DEV=0`，3.5mm 模拟口可用 `default:CARD=AMLAUGESOUND`）；
+  - 并行打印带 `[RX1:<ch>]` / `[RX2:<ch>]` 前缀的实时同步日志，`Ctrl+C` 一键清理三台主机全部进程。
+- **三机真机实测结果**（物理机有线 `FL,FR` + 盒子 1 无线 `FL` + 盒子 2 无线 `FR`，16 秒真实 TrueHD）：
+  - RX-1 (`10.77.0.175`, 5.15 内核)：`4000` 包，`lost=0`、`fec_rec=0`、`realigns=0`；
+  - RX-2 (`10.77.0.104`, 4.9 内核)：`3995` 包，`lost=0`、`fec_rec=0`、`realigns=0`；
+  - 两台完全独立物理无线盒子的跨机稳态相位差低至 **`9.3 ~ 22.9 μs`**（`< 0.1 ms` 验收目标）。
+

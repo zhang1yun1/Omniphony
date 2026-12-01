@@ -1,33 +1,35 @@
 #!/usr/bin/env bash
-# WAudio × Omniphony 交互式真机听音与混合输出测试脚本
+# WAudio × Omniphony 交互式多机（有线 + 双无线 RX）真机听音与同步测试脚本
 #
 # 默认拓扑：
-#   TX: 原生 Linux 物理机 (root@192.168.31.37, enp3s0=10.77.0.1 -> waudio_rx 5.8GHz AP)
-#   RX: CoreELEC ARM64 盒子 (root@192.168.31.240, wlan0=10.77.0.175 -> HDMI 电视)
+#   TX  : 原生 Linux 物理机 (root@192.168.31.37, enp3s0=10.77.0.1 -> waudio_rx 5.8GHz AP)
+#   RX-1: CoreELEC 盒子 1  (root@192.168.31.240, wlan0=10.77.0.175 -> surround71 HDMI 电视)
+#   RX-2: CoreELEC 盒子 2  (root@192.168.1.3,    wlan0=10.77.0.104 -> hdmi / 3.5mm 模拟口)
 #
-# 示例：
-#   1) 混合模式（物理机有线播 FL/FR，CoreELEC 电视无线同播 FL，方便人耳/录音对比有线无线同步）：
-#      ./scripts/waudio-lab-test.sh --mode hybrid --rx-channel FL --seconds 30
+# 常用示例：
+#   1) 三机全开（物理机有线 FL/FR + 盒子1 无线 SL + 盒子2 无线 SR）：
+#      ./scripts/waudio-lab-test.sh --mode hybrid --wired-channels FL,FR --rx-channel SL --rx2-channel SR --seconds 45
 #
-#   2) 混合模式（物理机有线播 FL/FR，CoreELEC 电视无线播 C 中置或 SL 环绕）：
-#      ./scripts/waudio-lab-test.sh --mode hybrid --rx-channel C --seconds 45
+#   2) 双无线盒子同声道同步听感盲测（盒子1 与 盒子2 同时无线播 FL，零回声即代表严丝合缝同步）：
+#      ./scripts/waudio-lab-test.sh --mode wireless --rx-channel FL --rx2-channel FL --seconds 45
 #
-#   3) 微调有线对齐延迟（如果感觉有线和无线有一点回声，每次调整 ±2~5ms）：
-#      ./scripts/waudio-lab-test.sh --mode hybrid --rx-channel FL --align-offset-ms 5.0
+#   3) 双无线盒子分声道立体声（盒子1 播 FL，盒子2 播 FR；如盒子2接3.5mm模拟口加 --rx2-alsa default:CARD=AMLAUGESOUND）：
+#      ./scripts/waudio-lab-test.sh --mode wireless --rx-channel FL --rx2-channel FR --seconds 45
 #
-#   4) 纯无线模式（物理机不占声卡，仅 CoreELEC 电视无线播放）：
-#      ./scripts/waudio-lab-test.sh --mode wireless --rx-channel FL --seconds 30
+#   4) 混合模式微调有线对齐无线偏移（如果物理机比无线电视早，加大 --align-offset-ms 如 15.0 / 30.0）：
+#      ./scripts/waudio-lab-test.sh --mode hybrid --wired-channels FL,FR --rx-channel FL --rx2-channel FR --align-offset-ms 20.0
 #
-#   5) 播放自定义片源（支持物理机上的 .thd / .wav / .mkv / .m2ts）：
-#      ./scripts/waudio-lab-test.sh --input /opt/Omniphony/test_truehd.thd --seconds 0
+#   5) 单无线盒子测试（不传 --rx2-channel 则只启动盒子1）：
+#      ./scripts/waudio-lab-test.sh --mode hybrid --wired-channels FL,FR --rx-channel FL --seconds 30
 
 set -euo pipefail
 
 MODE="hybrid"               # hybrid | wireless
 WIRED_CHANNELS="FL,FR"      # 逗号分隔的有线声道列表，对应 TX 有线 DAC 0,1,2...
 WIRED_DEVICE=""             # 留空=默认 PipeWire 声卡；可填 Pro Audio node.name
-RX_CHANNEL="FL"             # 分配给 CoreELEC 无线 RX 的逻辑声道
-RX_EXTRA_CHANNEL=""         # 可选：同时在 CoreELEC 后台加一个监控 RX 声道（如 C）
+RX_CHANNEL="FL"             # 分配给 RX-1 的逻辑声道
+RX2_CHANNEL=""              # 分配给 RX-2（第二台物理盒子）的逻辑声道；留空则不启动 RX-2
+RX_EXTRA_CHANNEL=""         # 可选：在 RX-1 上再挂一个无头监控节点（单盒多实例压测用）
 ALIGN_OFFSET_MS="0.0"       # 有线对齐无线微调偏移（ms）
 JITTER_MS="40"              # 无线 Jitter Buffer 深度（ms）
 NETWORK_LEAD_MS="6"         # 无线网络提前量（ms）
@@ -35,27 +37,33 @@ FEC_K="4"                   # XOR FEC 组大小（0=关闭）
 PACKET_MS="4"               # 无线分包周期（ms）
 SECONDS_RUN="30"            # 播放时长（秒），0=一直播到 Ctrl+C
 INPUT_PATH="/opt/Omniphony/test_truehd.thd"
-STEREO_MIRROR="true"        # CoreELEC HDMI 将单声道镜像到左右声道
 
 TX_SSH="root@192.168.31.37"
 TX_AUDIO_USER="aguan"
 TX_AP_IP="10.77.0.1"
+
 RX_SSH="root@192.168.31.240"
 RX_AP_IP="10.77.0.175"
 RX_ALSA_DEV="surround71:CARD=AMLAUGESOUND,DEV=0"
 RX_DEVICE_ID="0x0000000000000001"
+
+RX2_SSH="root@192.168.1.3"
+RX2_AP_IP="10.77.0.104"
+RX2_ALSA_DEV="hdmi:CARD=AMLAUGESOUND,DEV=0"
 RX2_DEVICE_ID="0x0000000000000002"
+RX3_DEVICE_ID="0x0000000000000003"
 
 usage() {
     cat <<'EOF'
 用法: ./scripts/waudio-lab-test.sh [选项]
 
 音频与路由选项:
-  --mode <hybrid|wireless>     运行模式 (默认: hybrid = 物理机有线 + 电视无线)
+  --mode <hybrid|wireless>     运行模式 (默认: hybrid = 物理机有线 + 无线 RX)
   --wired-channels <LIST>      有线逻辑声道列表，逗号分隔 (默认: FL,FR；例: FL,FR,C,LFE)
   --wired-device <NODE_NAME>   指定 TX PipeWire 有线声卡 node.name (默认: 系统默认声卡)
-  --rx-channel <CH>            无线 RX 播放的逻辑声道: FL/FR/C/LFE/SL/SR/BL/BR/TFL/TFR/TBL/TBR (默认: FL)
-  --rx-extra <CH>              可选: 在 CoreELEC 并发启动第 2 个无头监控 RX 声道 (如 C)
+  --rx-channel <CH>            RX-1 播放的逻辑声道: FL/FR/C/LFE/SL/SR/BL/BR/TFL/TFR/TBL/TBR (默认: FL)
+  --rx2-channel <CH>           启用第二台物理盒子 RX-2 并分配逻辑声道 (例: FR / SR / FL)
+  --rx-extra <CH>              可选: 在 RX-1 上额外启动一个无头监控节点
   --align-offset-ms <FLOAT>    有线路径对齐无线的延迟微调 ms，可正可负 (默认: 0.0)
   --jitter-ms <INT>            无线 Jitter Buffer 深度 ms (默认: 40)
   --fec-k <INT>                XOR FEC 组大小，0=关闭 (默认: 4)
@@ -67,9 +75,13 @@ usage() {
 主机与网络选项:
   --tx-ssh <USER@HOST>         TX 物理机 SSH (默认: root@192.168.31.37)
   --tx-ap-ip <IP>              TX 专用 AP 口 IP (默认: 10.77.0.1)
-  --rx-ssh <USER@HOST>         RX 盒子 SSH (默认: root@192.168.31.240)
-  --rx-ap-ip <IP>              RX 专用 AP 口 IP (默认: 10.77.0.175)
-  --rx-alsa <DEV>              RX ALSA 输出设备 (默认: surround71:CARD=AMLAUGESOUND,DEV=0)
+  --rx-ssh <USER@HOST>         RX-1 盒子 SSH (默认: root@192.168.31.240)
+  --rx-ap-ip <IP>              RX-1 专用 AP IP (默认: 10.77.0.175)
+  --rx-alsa <DEV>              RX-1 ALSA 输出设备 (默认: surround71:CARD=AMLAUGESOUND,DEV=0)
+  --rx2-ssh <USER@HOST>        RX-2 盒子 SSH (默认: root@192.168.1.3)
+  --rx2-ap-ip <IP>             RX-2 专用 AP IP (默认: 10.77.0.104)
+  --rx2-alsa <DEV>             RX-2 ALSA 输出设备 (默认: hdmi:CARD=AMLAUGESOUND,DEV=0；
+                               3.5mm模拟口可设为 default:CARD=AMLAUGESOUND；无声卡可设为 null)
   -h, --help                   显示帮助
 EOF
 }
@@ -80,6 +92,7 @@ while [[ $# -gt 0 ]]; do
         --wired-channels) WIRED_CHANNELS="$2"; shift 2 ;;
         --wired-device) WIRED_DEVICE="$2"; shift 2 ;;
         --rx-channel) RX_CHANNEL="$2"; shift 2 ;;
+        --rx2-channel) RX2_CHANNEL="$2"; shift 2 ;;
         --rx-extra) RX_EXTRA_CHANNEL="$2"; shift 2 ;;
         --align-offset-ms) ALIGN_OFFSET_MS="$2"; shift 2 ;;
         --jitter-ms) JITTER_MS="$2"; shift 2 ;;
@@ -92,6 +105,9 @@ while [[ $# -gt 0 ]]; do
         --rx-ssh) RX_SSH="$2"; shift 2 ;;
         --rx-ap-ip) RX_AP_IP="$2"; shift 2 ;;
         --rx-alsa) RX_ALSA_DEV="$2"; shift 2 ;;
+        --rx2-ssh) RX2_SSH="$2"; shift 2 ;;
+        --rx2-ap-ip) RX2_AP_IP="$2"; shift 2 ;;
+        --rx2-alsa) RX2_ALSA_DEV="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "未知参数: $1" >&2; usage; exit 1 ;;
     esac
@@ -117,8 +133,11 @@ if [[ "$MODE" == "hybrid" ]]; then
 fi
 
 ROUTES_YAML+="  - { logical: ${RX_CHANNEL}, target: wireless, device_id: \"${RX_DEVICE_ID}\", mode: line }"$'\n'
+if [[ -n "$RX2_CHANNEL" ]]; then
+    ROUTES_YAML+="  - { logical: ${RX2_CHANNEL}, target: wireless, device_id: \"${RX2_DEVICE_ID}\", mode: line }"$'\n'
+fi
 if [[ -n "$RX_EXTRA_CHANNEL" ]]; then
-    ROUTES_YAML+="  - { logical: ${RX_EXTRA_CHANNEL}, target: wireless, device_id: \"${RX2_DEVICE_ID}\", mode: power }"$'\n'
+    ROUTES_YAML+="  - { logical: ${RX_EXTRA_CHANNEL}, target: wireless, device_id: \"${RX3_DEVICE_ID}\", mode: power }"$'\n'
 fi
 
 WIRED_DEV_YAML="null"
@@ -145,20 +164,32 @@ ${ROUTES_YAML}
 EOF
 
 echo "================================================================"
-echo " WAudio 真机测试配置"
+echo " WAudio 多机真机测试配置"
 echo "----------------------------------------------------------------"
-echo " 模式          : ${MODE} (有线声道数=${WIRED_COUNT}: ${WIRED_CHANNELS})"
-echo " 无线 RX 声道  : ${RX_CHANNEL} -> ${RX_SSH} (${RX_AP_IP} / ${RX_ALSA_DEV})"
-[[ -n "$RX_EXTRA_CHANNEL" ]] && echo " 无线监控声道  : ${RX_EXTRA_CHANNEL} (CoreELEC 后台无头监控)"
+echo " 模式          : ${MODE} (TX 有线声道数=${WIRED_COUNT}: ${WIRED_CHANNELS})"
+echo " 无线 RX-1     : ${RX_CHANNEL} -> ${RX_SSH} (${RX_AP_IP} / ${RX_ALSA_DEV})"
+if [[ -n "$RX2_CHANNEL" ]]; then
+    echo " 无线 RX-2     : ${RX2_CHANNEL} -> ${RX2_SSH} (${RX2_AP_IP} / ${RX2_ALSA_DEV})"
+fi
+[[ -n "$RX_EXTRA_CHANNEL" ]] && echo " 无线监控 RX-3 : ${RX_EXTRA_CHANNEL} (RX-1 后台无头监控)"
 echo " 有线对齐微调  : ${ALIGN_OFFSET_MS} ms (基准 jitter=${JITTER_MS}ms + lead=${NETWORK_LEAD_MS}ms)"
 echo " 片源          : ${INPUT_PATH} (时长=${SECONDS_RUN}s, 0=手动 Ctrl+C 停止)"
 echo "================================================================"
 
+RX1_SSH_PID=""
+RX2_SSH_PID=""
+
 cleanup() {
     echo ""
-    echo "[清理] 正在停止 TX 与 RX 进程..."
+    echo "[清理] 正在停止 TX 与所有 RX 进程..."
+    [[ -n "$RX1_SSH_PID" ]] && kill "$RX1_SSH_PID" 2>/dev/null || true
+    [[ -n "$RX2_SSH_PID" ]] && kill "$RX2_SSH_PID" 2>/dev/null || true
     ssh -o BatchMode=yes -o ConnectTimeout=4 "$RX_SSH" \
         'killall waudio-rx-sim aplay 2>/dev/null || true' 2>/dev/null || true
+    if [[ -n "$RX2_CHANNEL" ]]; then
+        ssh -o BatchMode=yes -o ConnectTimeout=4 "$RX2_SSH" \
+            'killall waudio-rx-sim aplay 2>/dev/null || true' 2>/dev/null || true
+    fi
     ssh -o BatchMode=yes -o ConnectTimeout=4 "$TX_SSH" '
         if [ -f /tmp/waudio-lab-tx.pid ]; then
             kill "$(cat /tmp/waudio-lab-tx.pid)" 2>/dev/null || true
@@ -175,7 +206,7 @@ trap cleanup EXIT INT TERM
 scp -q "$TMP_YAML" "${TX_SSH}:/tmp/waudio-lab-run.yaml"
 ssh -o BatchMode=yes "$TX_SSH" "chmod a+r /tmp/waudio-lab-run.yaml /opt/Omniphony/test_truehd.thd 2>/dev/null || true"
 
-# 根据输入扩展名自动选择 bridge 与输入方式（.mkv/.m2ts 自动通过 ffmpeg 实时解封装 TrueHD 流）
+# 根据输入扩展名自动选择 bridge 与输入方式
 EXT="${INPUT_PATH##*.}"
 EXT_LOWER="${EXT,,}"
 if [[ "$EXT_LOWER" == "wav" ]]; then
@@ -209,36 +240,65 @@ sleep 1.5
 grep -E 'engine ready|Dialog|VBAP render|waudio: TX started|ERROR|error' /tmp/waudio-lab-tx.log | head -n 12 || cat /tmp/waudio-lab-tx.log | head -n 12
 "
 
-# 4. 启动 CoreELEC 无线 RX 并输出到电视 HDMI（实时打印每秒同步日志）
-echo "[RX] 正在启动 ${RX_SSH} 无线接收并输出至 ${RX_ALSA_DEV}（按 Ctrl+C 随时停止）..."
-ssh -o BatchMode=yes "$RX_SSH" "
-set -e
-if [ -n '${RX_EXTRA_CHANNEL}' ]; then
-    RUST_LOG=info /storage/waudio-rx-sim \
-        --device-id ${RX2_DEVICE_ID} \
-        --tx-host ${TX_AP_IP} \
-        --tx-clock-port 51001 \
-        --tx-control-port 51002 \
-        --bind-addr ${RX_AP_IP} \
-        --null-output \
-        --seconds ${SECONDS_RUN} > /tmp/waudio-lab-rx2.log 2>&1 &
-    RX2_PID=\$!
-fi
+# 辅助函数：构造远程 RX 运行命令（支持 ALSA 输出或 null 无头监控）
+run_remote_rx() {
+    local tag="$1"
+    local ssh_target="$2"
+    local ap_ip="$3"
+    local dev_id="$4"
+    local alsa_dev="$5"
+    local extra_ch="${6:-}"
 
-RUST_LOG=info /storage/waudio-rx-sim \
-    --device-id ${RX_DEVICE_ID} \
-    --tx-host ${TX_AP_IP} \
-    --tx-clock-port 51001 \
-    --tx-control-port 51002 \
-    --bind-addr ${RX_AP_IP} \
-    --stdout-pcm \
-    --seconds ${SECONDS_RUN} \
-    | aplay -D '${RX_ALSA_DEV}' -f S16_LE -r 48000 -c 2 -t raw -B 40000 -q
+    if [[ "$alsa_dev" == "null" ]]; then
+        ssh -o BatchMode=yes "$ssh_target" "
+            RUST_LOG=info /storage/waudio-rx-sim \
+                --device-id ${dev_id} \
+                --tx-host ${TX_AP_IP} \
+                --tx-clock-port 51001 \
+                --tx-control-port 51002 \
+                --bind-addr ${ap_ip} \
+                --null-output \
+                --seconds ${SECONDS_RUN}
+        " 2>&1 | sed -u "s/^/[${tag}] /"
+    else
+        ssh -o BatchMode=yes "$ssh_target" "
+            if [ -n '${extra_ch}' ]; then
+                RUST_LOG=info /storage/waudio-rx-sim \
+                    --device-id ${RX3_DEVICE_ID} \
+                    --tx-host ${TX_AP_IP} \
+                    --tx-clock-port 51001 \
+                    --tx-control-port 51002 \
+                    --bind-addr ${ap_ip} \
+                    --null-output \
+                    --seconds ${SECONDS_RUN} > /tmp/waudio-lab-rx3.log 2>&1 &
+                RX3_PID=\$!
+            fi
+            RUST_LOG=info /storage/waudio-rx-sim \
+                --device-id ${dev_id} \
+                --tx-host ${TX_AP_IP} \
+                --tx-clock-port 51001 \
+                --tx-control-port 51002 \
+                --bind-addr ${ap_ip} \
+                --stdout-pcm \
+                --seconds ${SECONDS_RUN} \
+                | aplay -D '${alsa_dev}' -f S16_LE -r 48000 -c 2 -t raw -B 40000 -q
+            if [ -n '${extra_ch}' ]; then
+                wait \$RX3_PID 2>/dev/null || true
+                tail -n 3 /tmp/waudio-lab-rx3.log || true
+                rm -f /tmp/waudio-lab-rx3.log
+            fi
+        " 2>&1 | sed -u "s/^/[${tag}] /"
+    fi
+}
 
-if [ -n '${RX_EXTRA_CHANNEL}' ]; then
-    wait \$RX2_PID 2>/dev/null || true
-    echo '=== RX-2 (${RX_EXTRA_CHANNEL}) 同步日志尾部 ==='
-    tail -n 5 /tmp/waudio-lab-rx2.log || true
-    rm -f /tmp/waudio-lab-rx2.log
+# 4. 并行启动 RX-1 与（可选的）RX-2
+echo "[RX] 正在启动无线接收节点（按 Ctrl+C 随时停止）..."
+if [[ -n "$RX2_CHANNEL" ]]; then
+    run_remote_rx "RX1:${RX_CHANNEL}" "$RX_SSH" "$RX_AP_IP" "$RX_DEVICE_ID" "$RX_ALSA_DEV" "$RX_EXTRA_CHANNEL" &
+    RX1_SSH_PID=$!
+    run_remote_rx "RX2:${RX2_CHANNEL}" "$RX2_SSH" "$RX2_AP_IP" "$RX2_DEVICE_ID" "$RX2_ALSA_DEV" "" &
+    RX2_SSH_PID=$!
+    wait "$RX1_SSH_PID" "$RX2_SSH_PID" || true
+else
+    run_remote_rx "RX1:${RX_CHANNEL}" "$RX_SSH" "$RX_AP_IP" "$RX_DEVICE_ID" "$RX_ALSA_DEV" "$RX_EXTRA_CHANNEL"
 fi
-"
